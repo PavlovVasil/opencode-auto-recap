@@ -10,6 +10,7 @@ import {
   isLastToUseModel,
   isProviderAllowed,
   isOtherSessionRunning,
+  notAwayYet,
   orderCandidates,
   prune,
   readSettings,
@@ -19,6 +20,7 @@ import {
   type Recap,
   TIMESTAMP_SERVICE_KEY,
   usesFocus,
+  wasAwayLongEnough,
   type Snapshot,
   type TimestampService,
 } from '../src/core.ts'
@@ -30,7 +32,6 @@ const ready: Snapshot = {
   auto: true,
   sessionID: 'ses_1',
   onScreen: true,
-  leftScreenAt: 0,
   claimedElsewhere: false,
   idle: true,
   stateKey: 'msg_9',
@@ -55,6 +56,7 @@ test('settings: defaults', () => {
     minUserMessages: 3,
     maxChars: 400,
     recapColdSessions: false,
+    graceMs: 0,
     providers: [],
     language: undefined,
     instructions: undefined,
@@ -260,22 +262,43 @@ test('trigger: the wait after the last turn applies in every mode', () => {
   }
 })
 
-test('background tab: recapped once it has been left for the waiting time', () => {
-  const justLeft: Snapshot = { ...ready, onScreen: false, leftScreenAt: ready.now - 1000, turnEndedAt: 0 }
+test('background tab: its recap is written as soon as it is left', () => {
+  const left: Snapshot = { ...ready, onScreen: false }
   const reason = (state: Snapshot) => {
     const decision = decide(state, settings)
 
     return decision.type === 'wait' ? decision.reason : 'generate'
   }
 
-  assert.equal(reason(justLeft), 'tab left 1s ago')
-  assert.equal(reason({ ...justLeft, leftScreenAt: ready.now - settings.idleMs }), 'generate')
-  // A turn that has just finished in the background still waits its own time.
-  assert.equal(reason({ ...justLeft, leftScreenAt: 0, turnEndedAt: ready.now - 1000 }), 'turn ended 1s ago')
+  assert.equal(reason(left), 'generate')
+  // No waiting time after the turn: the model has the session cached right now.
+  assert.equal(reason({ ...left, turnEndedAt: ready.now - 1000 }), 'generate')
+  // A tab that is still answering is not recapped.
+  assert.equal(reason({ ...left, idle: false }), 'session busy')
+  assert.equal(notAwayYet(left, settings), undefined)
+})
+
+test('notAwayYet: the session on screen keeps the rule of Claude Code', () => {
+  const shown: Snapshot = { ...ready, onScreen: true }
+
+  assert.equal(notAwayYet(shown, settings), undefined)
+  assert.equal(notAwayYet({ ...shown, turnEndedAt: ready.now - 1000 }, settings), 'turn ended 1s ago')
+  assert.equal(notAwayYet({ ...shown, focus: 'focused' }, settings), 'terminal is focused')
+  assert.equal(notAwayYet({ ...shown, focus: 'unknown', lastInputAt: ready.now - 5000 }, settings), 'key pressed 5s ago')
+})
+
+test('wasAwayLongEnough: a recap is shown only after a real absence from the tab', () => {
+  const now = 1_000_000
+
+  assert.equal(wasAwayLongEnough(now - settings.idleMs, now, settings), true)
+  assert.equal(wasAwayLongEnough(now - settings.idleMs + 1, now, settings), false)
+  assert.equal(wasAwayLongEnough(now - 5000, now, settings), false)
+  assert.equal(wasAwayLongEnough(undefined, now, settings), true, 'a session this window has not shown before')
+  assert.equal(wasAwayLongEnough(now - 30_000, now, readSettings({ idleMinutes: 0.5 })), true)
 })
 
 test('background tab: focus and key presses of the tab on screen do not matter', () => {
-  const left: Snapshot = { ...ready, onScreen: false, leftScreenAt: 0, turnEndedAt: 0 }
+  const left: Snapshot = { ...ready, onScreen: false, turnEndedAt: 0 }
 
   for (const trigger of ['focus', 'idle', 'auto']) {
     const mode = readSettings({ trigger })
@@ -286,7 +309,7 @@ test('background tab: focus and key presses of the tab on screen do not matter',
 })
 
 test('background tab: the other rules still apply', () => {
-  const left: Snapshot = { ...ready, onScreen: false, leftScreenAt: 0, turnEndedAt: 0 }
+  const left: Snapshot = { ...ready, onScreen: false, turnEndedAt: 0 }
   const blocked = (change: Partial<Snapshot>) => decide({ ...left, ...change }, settings).type === 'wait'
 
   assert.equal(blocked({}), false)
@@ -345,6 +368,11 @@ test('settings: the new options', () => {
   assert.equal(settings.language, undefined)
   assert.equal(settings.instructions, undefined)
 
+  assert.equal(settings.graceMs, 0)
+  assert.equal(readSettings({ graceSeconds: 5 }).graceMs, 5000)
+  assert.equal(readSettings({ graceSeconds: 0.5 }).graceMs, 500)
+  assert.equal(readSettings({ graceSeconds: -1 }).graceMs, 0)
+  assert.equal(readSettings({ graceSeconds: '5' }).graceMs, 0)
   assert.equal(settings.tabs, true)
   assert.equal(readSettings({ tabs: false }).tabs, false)
   assert.equal(readSettings({ tabs: 'no' }).tabs, true)

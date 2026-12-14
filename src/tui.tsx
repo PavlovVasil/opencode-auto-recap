@@ -7,8 +7,9 @@
 // one or two sentence recap and shows it above the prompt, ready for when you
 // come back. "Away" means the terminal window has lost the focus, or, in a
 // terminal that does not report its focus, that no key was pressed for a while.
-// A session tab that is open in the background counts as left once you have been
-// on another tab for that long.
+// A session tab that is open in the background has its recap written when you
+// leave it, while the model still has it cached, and shown when you come back
+// after having been away for that long.
 // The question goes through `session.generate`, which answers from the session's
 // context without adding anything to the transcript.
 import { appendFileSync } from 'node:fs'
@@ -24,12 +25,14 @@ import {
   isLastToUseModel,
   isProviderAllowed,
   isOtherSessionRunning,
+  notAwayYet,
   orderCandidates,
   prune,
   readSettings,
   recapTime,
   sessionsOnModel,
   stateKey,
+  wasAwayLongEnough,
   type Claim,
   type Decision,
   type Focus,
@@ -59,6 +62,9 @@ const CLAIM_SETTLE_MS = 600
 // Longest wait for a write to shared storage. A write that never returns must
 // not leave the plugin waiting forever.
 const STORAGE_TIMEOUT_MS = 5_000
+// After shared storage has not answered, a recap is left alone for this long
+// and then tried again.
+const STORAGE_RETRY_MS = 30_000
 const TITLE = 'Auto recap'
 
 /** What the other sessions on the server are doing with the model. */
@@ -84,14 +90,43 @@ interface View {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
+/** Shared storage did not confirm a write in time. It may well do so later. */
+class StorageBusy extends Error {
+  constructor() {
+    super('Shared storage did not answer.')
+  }
+}
+
 /** Waits for a storage write, but not forever. */
 const written = (write: Promise<void>) =>
   Promise.race([
     write,
     sleep(STORAGE_TIMEOUT_MS).then(() => {
-      throw new Error('Shared storage did not answer.')
+      throw new StorageBusy()
     }),
   ])
+
+/**
+ * True unless the window that wrote a claim is known to be gone. A window's
+ * name starts with its process ID, and all windows that share the storage run
+ * on this machine. A window that is closed, or crashes, in the middle of a
+ * recap leaves its claim behind; without this check the others would wait for
+ * it until the claim expires.
+ */
+const windowAlive = (name: string): boolean => {
+  const pid = Number(name.split('-')[0])
+
+  if (!Number.isInteger(pid) || pid <= 0) return true
+
+  try {
+    process.kill(pid, 0)
+
+    return true
+  } catch (error) {
+    // No permission to signal it means it exists.
+    return (error as { code?: string }).code === 'EPERM'
+  }
+}
 
 export default Plugin.define({
   id: 'auto-recap',
@@ -131,7 +166,17 @@ export default Plugin.define({
     // only recapped by a window that has shown it: the same tabs appear in every
     // window, and another window may be the one you are reading it in.
     const lastOnScreen = new Map<string, number>()
+    // The state of each session for which a recap may be shown. A recap is
+    // written early for a background tab, but shown only once you have really
+    // been away: see `reveal`.
+    const revealed = new Map<string, string>()
+    // Sessions you have just returned to after a long absence, until their
+    // messages are loaded and the state they are in is known.
+    const returned = new Set<string>()
     const usages = new Map<string, Usage>()
+    // Sessions whose recap is not to be tried before the given time, because
+    // shared storage did not answer.
+    const retryAfter = new Map<string, number>()
     const lastLogged = new Map<string, string>()
     // Unknown until the terminal reports a focus change.
     let focus: Focus = 'unknown'
@@ -205,6 +250,13 @@ export default Plugin.define({
       }
     }
 
+    /** True when another window that still exists is writing the recap for this state. */
+    const claimedElsewhere = (sessionID: string | undefined, key: string | undefined): boolean => {
+      const held = sessionID ? claims.bySession[sessionID] : undefined
+
+      return isClaimedElsewhere(held, key, me, Date.now(), CLAIM_TTL_MS) && windowAlive(held!.by)
+    }
+
     const snapshot = (sessionID: string | undefined, current: string | undefined): Snapshot => {
       const now = Date.now()
       const messages = sessionID ? context.data.session.message.list(sessionID) : []
@@ -217,14 +269,7 @@ export default Plugin.define({
         auto: autoOn(),
         sessionID,
         onScreen: sessionID !== undefined && sessionID === current,
-        leftScreenAt: sessionID ? (lastOnScreen.get(sessionID) ?? 0) : 0,
-        claimedElsewhere: isClaimedElsewhere(
-          sessionID ? claims.bySession[sessionID] : undefined,
-          key,
-          me,
-          now,
-          CLAIM_TTL_MS,
-        ),
+        claimedElsewhere: claimedElsewhere(sessionID, key),
         idle: sessionID !== undefined && isIdle(sessionID),
         stateKey: key,
         userMessages: countUserMessages(messages),
@@ -306,6 +351,22 @@ export default Plugin.define({
       return recapTime(service, at, Date.now())
     }
 
+    /**
+     * Notes that a recap for the session's present state may be shown. That is
+     * the case when you have just come back to it after a long absence, and when
+     * it is on screen and you count as away, which is when Claude Code would
+     * show one.
+     */
+    const reveal = (state: Snapshot) => {
+      const sessionID = state.sessionID
+
+      if (sessionID === undefined || state.stateKey === undefined || !state.onScreen) return
+
+      if (returned.delete(sessionID) || (state.idle && notAwayYet(state, settings) === undefined)) {
+        revealed.set(sessionID, state.stateKey)
+      }
+    }
+
     /** Shows a session's stored recap only while it still describes the conversation. */
     const refreshView = (state: Snapshot) => {
       const sessionID = state.sessionID
@@ -313,7 +374,11 @@ export default Plugin.define({
       if (sessionID === undefined) return
 
       const recap = saved.bySession[sessionID]
-      const fresh = recap !== undefined && state.idle && recap.key === state.stateKey
+      const fresh =
+        recap !== undefined &&
+        state.idle &&
+        recap.key === state.stateKey &&
+        revealed.get(sessionID) === recap.key
       const working = job !== undefined && job.manual && job.sessionID === sessionID
       const next: View = {
         text: fresh && !working ? recap.text : '',
@@ -347,15 +412,15 @@ export default Plugin.define({
      * it alone. Returns false when another window got there first.
      */
     const claim = async (sessionID: string, key: string): Promise<boolean> => {
-      if (isClaimedElsewhere(claims.bySession[sessionID], key, me, Date.now(), CLAIM_TTL_MS)) return false
+      if (claimedElsewhere(sessionID, key)) return false
 
       await written(
         updateClaims((draft) => {
           const now = Date.now()
 
-          // Claims left behind by a window that crashed go out with the next one.
+          // Claims left behind by a window that is gone go out with the next one.
           for (const [id, other] of Object.entries(draft.bySession)) {
-            if (now - other.at >= CLAIM_TTL_MS) delete draft.bySession[id]
+            if (now - other.at >= CLAIM_TTL_MS || !windowAlive(other.by)) delete draft.bySession[id]
           }
 
           draft.bySession[sessionID] = { key, by: me, at: now }
@@ -389,6 +454,8 @@ export default Plugin.define({
       }, REQUEST_TIMEOUT_MS)
 
       job = { sessionID, key, manual, controller }
+      // A recap you asked for is shown whatever the absence.
+      if (manual) revealed.set(sessionID, key)
       // Noted before anything can fail, so that a failure is not tried again on
       // every check.
       attempted.set(sessionID, key)
@@ -443,6 +510,13 @@ export default Plugin.define({
         debug(
           `failed session=${sessionID} aborted=${controller.signal.aborted} timedOut=${timedOut} error=${String(error)}`,
         )
+
+        // Storage that did not answer is not a reason to give this recap up for
+        // good. Leave it alone for a while, then let it be tried again.
+        if (error instanceof StorageBusy) {
+          attempted.delete(sessionID)
+          retryAfter.set(sessionID, Date.now() + STORAGE_RETRY_MS)
+        }
 
         if (manual && !stopped) {
           context.ui.toast.show({
@@ -511,7 +585,9 @@ export default Plugin.define({
       if (decision.type === 'generate') {
         const usage = usages.get(sessionID)
 
-        if (!settings.recapColdSessions && cold.get(sessionID) === state.stateKey) {
+        if ((retryAfter.get(sessionID) ?? 0) > Date.now()) {
+          decision = { type: 'wait', reason: 'shared storage did not answer, trying again later' }
+        } else if (!settings.recapColdSessions && cold.get(sessionID) === state.stateKey) {
           decision = { type: 'wait', reason: 'another session used the model last' }
         } else if (usage === undefined || Date.now() - usage.at > USAGE_TTL_MS) {
           decision = { type: 'wait', reason: 'checking other sessions' }
@@ -537,6 +613,11 @@ export default Plugin.define({
       if (current !== shownSession) {
         shownSession = current
         lastInput = now
+
+        // Coming back to a session after a real absence: its recap may be shown.
+        if (current !== undefined && wasAwayLongEnough(lastOnScreen.get(current), now, settings)) {
+          returned.add(current)
+        }
       }
 
       if (current !== undefined) lastOnScreen.set(current, now)
@@ -558,6 +639,7 @@ export default Plugin.define({
       for (const sessionID of candidates) {
         const { state, decision } = consider(sessionID, current)
 
+        reveal(state)
         refreshView(state)
 
         // One recap at a time: the first session that is due gets it.
@@ -631,8 +713,12 @@ export default Plugin.define({
      * recap is outdated and in the way: give it up at once, without waiting for
      * the session's status to catch up. If it is in another session on the same
      * model, and the model is treated as one that serves a single conversation
-     * at a time, an automatic recap would hold that turn up: give it up as well,
-     * and let it be tried again later.
+     * at a time, an automatic recap holds that turn up. By default it is given
+     * up at once: a recap must not delay a prompt, and how long the model thinks
+     * about one varies from a few seconds to many. The `graceSeconds` option
+     * lets it run that much longer first, for those who would sooner wait a
+     * moment than lose the recap. It is lost when given up, since its session
+     * is no longer the last to have used the model afterwards.
      */
     const onTurnStart = (event: { readonly data: { readonly sessionID: string } }) => {
       // What was known about the other sessions is out of date now: the next
@@ -652,8 +738,17 @@ export default Plugin.define({
               mine == null || theirs == null || (mine.id === theirs.id && mine.providerID === theirs.providerID)
 
             if (sameModel) {
-              attempted.delete(job.sessionID)
-              job.controller.abort()
+              const waiting = job
+              const giveUp = () => {
+                if (job !== waiting) return
+
+                debug(`give up session=${waiting.sessionID}: another session is waiting for the model`)
+                attempted.delete(waiting.sessionID)
+                waiting.controller.abort()
+              }
+
+              if (settings.graceMs === 0) giveUp()
+              else setTimeout(giveUp, settings.graceMs)
             }
           }
         }
@@ -730,7 +825,8 @@ export default Plugin.define({
     debug(
       `loaded window=${me} trigger=${settings.trigger} tabs=${settings.tabs} idleMs=${settings.idleMs} ` +
         `minUserMessages=${settings.minUserMessages} auto=${settings.auto} ` +
-        `providers=${settings.providers.join(',') || 'all'} recapColdSessions=${settings.recapColdSessions}`,
+        `providers=${settings.providers.join(',') || 'all'} recapColdSessions=${settings.recapColdSessions} ` +
+        `graceMs=${settings.graceMs}`,
     )
     tick()
 

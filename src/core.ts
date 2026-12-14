@@ -22,8 +22,9 @@ export interface Settings {
   /** What counts as being away. */
   readonly trigger: Trigger
   /**
-   * Also write recaps for session tabs that are open but not on screen, once
-   * they have been left for the waiting time.
+   * Also write recaps for session tabs that are open but not on screen. They
+   * are written when the tab is left and shown when you come back after the
+   * waiting time.
    */
   readonly tabs: boolean
   /** Time that must pass after the last finished turn before a recap is made. */
@@ -38,6 +39,13 @@ export interface Settings {
    * such a recap is slow and throws away the other session's cache.
    */
   readonly recapColdSessions: boolean
+  /**
+   * How long an automatic recap that is being written may keep the model once
+   * another session on the same model starts a turn. 0 gives it up at once, so
+   * that a recap never delays a prompt. A recap that is given up is lost: its
+   * session is no longer the last to have used the model.
+   */
+  readonly graceMs: number
   /**
    * Providers whose sessions get automatic recaps. Empty means all. Use it to
    * keep automatic recaps to a local model, so that a paid one is never billed.
@@ -73,6 +81,7 @@ export const DEFAULTS = {
   idleMinutes: 3,
   minUserMessages: 3,
   maxChars: 400,
+  graceSeconds: 0,
 } as const
 
 function numberIn(value: unknown, min: number, max: number, fallback: number): number {
@@ -93,6 +102,7 @@ export function readSettings(options: Readonly<Record<string, unknown>> | undefi
     minUserMessages: Math.floor(numberIn(raw.minUserMessages, 1, 1000, DEFAULTS.minUserMessages)),
     maxChars: Math.floor(numberIn(raw.maxChars, 80, 2000, DEFAULTS.maxChars)),
     recapColdSessions: raw.recapColdSessions === true,
+    graceMs: Math.round(numberIn(raw.graceSeconds, 0, 120, DEFAULTS.graceSeconds) * 1000),
     providers: Array.isArray(raw.providers)
       ? raw.providers.filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '').map((entry) => entry.trim())
       : [],
@@ -150,8 +160,6 @@ export interface Snapshot {
    * that is open in the background.
    */
   readonly onScreen: boolean
-  /** When a background tab was last on screen in this window. */
-  readonly leftScreenAt: number
   /** Another window is already writing a recap for this state. */
   readonly claimedElsewhere: boolean
   /** The session and all its subagents are idle. */
@@ -201,25 +209,48 @@ export function decide(snapshot: Snapshot, settings: Settings): Decision {
     return wait('another session used the model last')
   }
 
+  const notYet = notAwayYet(snapshot, settings)
+
+  return notYet === undefined ? { type: 'generate' } : wait(notYet)
+}
+
+/**
+ * Why the session does not count as left yet, or undefined when it does.
+ *
+ * The session on screen follows Claude Code: the waiting time since the last
+ * turn must have passed and you must be away, by focus or by key presses.
+ *
+ * A background tab was left when you switched to another one. Focus and key
+ * presses belong to the tab on screen and say nothing about it. Its recap is
+ * written at once: right after you leave a tab, a model server that keeps one
+ * conversation cached still has this one, so the recap is quick and costs the
+ * next conversation nothing. Whether that recap is shown when you come back is
+ * a separate matter: see `wasAwayLongEnough`.
+ */
+export function notAwayYet(snapshot: Snapshot, settings: Settings): string | undefined {
+  if (!snapshot.onScreen) return undefined
+
   const sinceTurn = snapshot.now - snapshot.turnEndedAt
 
-  if (sinceTurn < settings.idleMs) return wait(`turn ended ${Math.floor(sinceTurn / 1000)}s ago`)
+  if (sinceTurn < settings.idleMs) return `turn ended ${Math.floor(sinceTurn / 1000)}s ago`
 
-  if (!snapshot.onScreen) {
-    // A background tab: you left it when you switched to another tab. Focus and
-    // key presses belong to the tab on screen and say nothing about this one.
-    const sinceLeft = snapshot.now - snapshot.leftScreenAt
-
-    if (sinceLeft < settings.idleMs) return wait(`tab left ${Math.floor(sinceLeft / 1000)}s ago`)
-  } else if (usesFocus(settings.trigger, snapshot.focus)) {
-    if (snapshot.focus !== 'blurred') return wait('terminal is focused')
-  } else {
-    const sinceInput = snapshot.now - snapshot.lastInputAt
-
-    if (sinceInput < settings.idleMs) return wait(`key pressed ${Math.floor(sinceInput / 1000)}s ago`)
+  if (usesFocus(settings.trigger, snapshot.focus)) {
+    return snapshot.focus !== 'blurred' ? 'terminal is focused' : undefined
   }
 
-  return { type: 'generate' }
+  const sinceInput = snapshot.now - snapshot.lastInputAt
+
+  return sinceInput < settings.idleMs ? `key pressed ${Math.floor(sinceInput / 1000)}s ago` : undefined
+}
+
+/**
+ * True when a tab you return to was left for the waiting time, so that a recap
+ * written in the meantime is worth showing. A recap of something you read a
+ * moment ago would only be noise. `lastOnScreen` is undefined for a session
+ * this window has not shown before, which counts as a long absence.
+ */
+export function wasAwayLongEnough(lastOnScreen: number | undefined, now: number, settings: Settings): boolean {
+  return lastOnScreen === undefined || now - lastOnScreen >= settings.idleMs
 }
 
 /**

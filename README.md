@@ -17,28 +17,30 @@ plugin stops matching, it switches itself off and says so.
 
 ## How it works
 
-- The recap is requested once `idleMinutes` (3 by default) have passed since the
-  last finished turn and you are away. It is written in the background, so it is
-  ready when you come back.
-- "Away" means the terminal window has lost the focus. See [When you count as
-  away](#when-you-count-as-away) for terminals that do not report their focus.
-- The session needs at least `minUserMessages` turns (3 by default).
+- A recap is written when a session's turn has finished and you are away from it. It
+  is written in the background, so it is ready when you come back.
+- For the session on screen, "away" follows Claude Code: `idleMinutes` (3 by default)
+  have passed since the last finished turn and the terminal window has lost the
+  focus. See [When you count as away](#when-you-count-as-away) for terminals that do
+  not report their focus.
+- For a session tab in the background, "away" means you switched to another tab. See
+  [Session tabs](#session-tabs).
+- The session needs at least `minUserMessages` turns (3 by default). A turn is one
+  message of yours and the answer to it.
 - The question goes through the server's `session.generate` call. It is answered by
   the session's own model with the session's context, and nothing is added to the
   transcript.
 - A recap belongs to one state of the conversation. It disappears when a new turn
-  starts, and a new one is written the next time you are away. The same state is
-  never recapped twice. Switching agent or model does not count as a new state.
+  starts. The same state is never recapped twice. Switching agent or model does not
+  count as a new state.
 - Recaps are stored, so reopening a session shows its recap at once, without asking
   the model again. The last 40 sessions are kept.
-- If you send a prompt while a recap is being written, the recap request is
-  cancelled so that it does not hold up your turn.
-- Session tabs that are open in the background get their recaps too. See
-  [Session tabs](#session-tabs).
+- A recap never holds up your work: if you send a prompt while one is being written,
+  it is given up. See [`graceSeconds`](#graceseconds).
 
 ### When you count as away
 
-The `trigger` option decides:
+This is about the session on screen. The `trigger` option decides:
 
 | `trigger` | You are away when |
 | --- | --- |
@@ -62,45 +64,52 @@ typing for `idleMinutes` also produces a recap.
 
 ### Session tabs
 
-With several session tabs open, each tab behaves like a terminal of its own. A tab
-counts as left once you have been on another tab for `idleMinutes`; its recap is then
-written in the background and is there when you switch back. The focus of the terminal
-and your key presses belong to the tab on screen and play no part for the others.
+With several session tabs open, each tab behaves like a terminal of its own.
 
-- Only one recap is written at a time. The tab on screen comes first, then the
-  background tabs, the most recently finished first.
-- A window writes background recaps only for tabs that were on its screen since it
-  started. Tabs that OpenCode restored at startup and that you have not opened yet
-  are left alone until you open them.
-- The same tabs appear in every OpenCode window. The windows agree among themselves,
-  so a recap is written once, whichever window gets to it first.
-- With a local model that serves one conversation at a time, the guard below applies
-  to tabs as well: a background tab gets its recap only if no other session has used
-  the model since. In practice that means few background recaps on such a setup, on
-  purpose.
+- **Written when you leave.** The recap of a tab is written as soon as you switch to
+  another tab, provided its turn has finished. If the tab is still answering when you
+  leave, the recap is written when the answer is complete. The reason for not waiting:
+  at that moment a model server that keeps one conversation cached still has this
+  one, so the recap is quick and takes nothing away from the tab you move to.
+- **Shown after a real absence.** When you come back, the recap is shown only if you
+  were away from the tab for `idleMinutes`. Switch away and straight back, and you
+  see nothing: a recap of what you read a moment ago would only be noise. The recap
+  is kept, and shown once you have been away long enough.
+- **One at a time.** The session on screen comes first, then the background tabs, the
+  most recently finished first.
+- **Only tabs this window has shown.** A window writes background recaps for tabs
+  that were on its screen since it started. Tabs that OpenCode restored at startup
+  and that you have not opened yet are left alone until you open them.
+- **Several windows.** The same tabs appear in every OpenCode window. The windows
+  agree among themselves, so a recap is written once, whichever window gets to it
+  first. If that window is closed in the middle, another one takes over.
 
-Set `tabs` to `false` to recap only the session on screen.
+Set [`tabs`](#tabs) to `false` to recap only the session on screen.
 
 ### The single-slot guard
 
-A local model server with one slot keeps one conversation cached. A background
-recap for another session would be slow and would replace that cache. So an
-automatic recap is only requested when:
+A local model server with one slot keeps one conversation cached. A recap for a
+session it no longer has cached would be slow, because the whole context is read
+again, and would replace the cache of the session you are working in. So an automatic
+recap is only requested when:
 
 - no other session on the same model is running a turn, and
 - this session was the last one on that model to run a turn.
 
 Sessions on a different model are ignored: they do not touch this model's cache.
-While the guard is on, an automatic recap is also given up the moment any session on
-the same model starts a turn, so that it never holds that turn up.
-`/recap` skips these checks. Set `recapColdSessions` to `true` to drop the second
-condition and the giving up, for example with a cloud model.
+
+In practice: you finish a turn in tab A and switch to tab B. Tab A's recap is written
+right then, while A is still cached. Once you send a prompt in tab B, the cache
+belongs to B, and A gets no further recap until it runs a turn of its own.
+
+`/recap` skips the guard. [`recapColdSessions`](#recapcoldsessions) switches the second
+condition off.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `/recap` | Writes a recap of the open session now. |
+| `/recap` | Writes a recap of the session on screen now, whatever its length and whether or not you were away. It is shown at once. |
 | `/recap-auto` | Switches automatic recaps on or off. The choice is remembered and overrides the `auto` option. |
 
 Both are also in the command palette.
@@ -168,45 +177,229 @@ add it to the `plugins` array in `cli.json`:
 }
 ```
 
-Set `showTime` to `false` to never show a time.
-
 ## Options
+
+The plugin works without any. To set one, write the plugin's entry as an object with
+`options`, in the file where you registered it:
 
 ```json
 {
   "plugins": [
     {
       "package": "github:PavlovVasil/opencode-auto-recap#main",
-      "options": { "idleMinutes": 5 }
+      "options": {
+        "idleMinutes": 5,
+        "providers": ["ollama"]
+      }
     }
   ]
 }
 ```
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `auto` | `true` | Write recaps automatically. `/recap-auto` overrides it and is remembered. |
-| `trigger` | `"auto"` | What counts as being away: `"focus"`, `"idle"` or `"auto"`. See above. |
-| `idleMinutes` | `3` | Time since the last finished turn before a recap is written. With `idle`, also the time without a key press; for a background tab, also the time since you left it. |
-| `tabs` | `true` | Also write recaps for session tabs in the background. See [Session tabs](#session-tabs). |
-| `minUserMessages` | `3` | Sessions with fewer turns get no automatic recap. |
-| `maxChars` | `400` | Longest recap shown. |
-| `providers` | all | List of provider IDs. Only sessions on these providers get automatic recaps, for example `["ollama"]` to keep them to a local model. `/recap` works everywhere. |
-| `language` | follows the conversation | Language of the recap, for example `"German"`. |
-| `instructions` | none | Extra instructions for the recap, for example `"Mention open pull requests."`. At most 600 characters. |
-| `showTime` | `true` | Show when the recap was written. See above. |
-| `recapColdSessions` | `false` | See the single-slot guard. |
-| `debugLog` | none | Path of a file that receives one line per decision change. |
+Restart OpenCode after changing options. A value of the wrong type, or outside the
+allowed range, is ignored and the default is used; the plugin does not report it.
 
-A wrong value keeps the default.
+| Option | Default | In one line |
+| --- | --- | --- |
+| [`auto`](#auto) | `true` | Write recaps automatically. |
+| [`trigger`](#trigger) | `"auto"` | What counts as being away from the session on screen. |
+| [`idleMinutes`](#idleminutes) | `3` | How long you must be away. |
+| [`minUserMessages`](#minusermessages) | `3` | How long a session must be before it gets a recap. |
+| [`tabs`](#tabs) | `true` | Also recap session tabs in the background. |
+| [`providers`](#providers) | all | Limit automatic recaps to some providers. |
+| [`recapColdSessions`](#recapcoldsessions) | `false` | Recap sessions the model no longer has cached. |
+| [`graceSeconds`](#graceseconds) | `0` | Let a recap finish before a prompt in another session. |
+| [`language`](#language) | follows the conversation | Language of the recap. |
+| [`instructions`](#instructions) | none | Extra wording for the recap. |
+| [`maxChars`](#maxchars) | `400` | Longest recap shown. |
+| [`showTime`](#showtime) | `true` | Show when the recap was written. |
+| [`debugLog`](#debuglog) | none | Write the plugin's decisions to a file. |
+
+### `auto`
+
+`true` or `false`. Default `true`.
+
+Whether recaps are written without being asked for. With `false`, nothing is ever sent
+to the model unless you type `/recap`.
+
+`/recap-auto` switches the same thing from inside OpenCode. Its choice is remembered
+across restarts and wins over this option, in both directions: if you once switched
+recaps off with `/recap-auto`, setting `auto` to `true` does not bring them back; run
+`/recap-auto` again.
+
+Set it to `false` if you only ever want recaps on demand.
+
+### `trigger`
+
+`"focus"`, `"idle"` or `"auto"`. Default `"auto"`.
+
+What counts as being away from the session on screen. It has no effect on background
+tabs, which count as left when you switch away from them.
+
+- `"focus"`: the terminal window has lost the focus. Exactly Claude Code's rule. Use it
+  if your terminal reports focus and you never want a recap while you sit in front of
+  it.
+- `"idle"`: no key was pressed for `idleMinutes`. Use it if your terminal does not
+  report focus, or if you want a recap after reading for a while without switching
+  windows. Mouse scrolling does not count as a key press.
+- `"auto"`: `"focus"` once the terminal has reported a focus change in this window,
+  `"idle"` until then. It works everywhere without setup.
+
+See [When you count as away](#when-you-count-as-away).
+
+### `idleMinutes`
+
+A number from `0.05` to `1440`. Default `3`. Fractions are allowed: `0.5` is 30 seconds.
+
+The waiting time. It is used in three places:
+
+- For the session on screen, this much time must have passed since its last finished
+  turn before a recap is written.
+- With `trigger` `"idle"`, and with `"auto"` before the first focus report, this is
+  also how long no key may have been pressed.
+- For a background tab, this is how long you must have been away from it for its
+  recap to be shown when you return. The recap itself is written earlier.
+
+Raise it if recaps appear after absences that feel too short to you. Lower it if you
+switch between tasks quickly.
+
+### `minUserMessages`
+
+A whole number from `1` to `1000`. Default `3`.
+
+Sessions with fewer messages of yours get no automatic recap: a short session is
+quicker to reread than to summarize. Slash commands and switching agent or model do
+not count as messages.
+
+Set it to `1` to recap every session. `/recap` ignores this option.
+
+### `tabs`
+
+`true` or `false`. Default `true`.
+
+Whether session tabs that are open in the background get recaps. With `false`, only
+the session on screen is ever recapped, and a tab gets its recap only while you are
+looking at it and count as away.
+
+Set it to `false` if you pay per request and switch tabs often: with `true`, leaving a
+tab after a new turn costs one request each time, also when you return right away.
+
+See [Session tabs](#session-tabs).
+
+### `providers`
+
+A list of provider IDs, for example `["ollama"]`. Default: all providers.
+
+Only sessions whose model belongs to one of the listed providers get automatic recaps.
+The IDs are the ones in your OpenCode configuration, the part before the slash in a
+model name such as `ollama/llama3`. An empty list means no restriction.
+
+Use it to keep automatic recaps to a local model, so that a paid provider is never
+billed for one. `/recap` ignores this option and works for any session.
+
+### `recapColdSessions`
+
+`true` or `false`. Default `false`.
+
+Whether a session is recapped automatically even though another session has used the
+same model after it. With `false`, the [single-slot guard](#the-single-slot-guard)
+applies in full.
+
+Set it to `true` with a cloud provider, or a local server that runs several requests
+side by side with a cache for each: there a recap for an older session costs nothing
+extra. Leave it `false` with a server that keeps one conversation cached; `true` there
+means every such recap reads a whole context again and pushes your current session
+out of the cache.
+
+With `true`, the plugin also stops giving recaps up when another session starts a
+turn, so `graceSeconds` has no effect.
+
+### `graceSeconds`
+
+A number from `0` to `120`. Default `0`.
+
+What happens when a recap is being written and another session on the same model
+starts a turn, for example because you sent a prompt in another tab. A server with one
+slot answers one request at a time, so the turn would wait for the recap.
+
+- `0`: the recap is given up at once. Your prompt is not delayed: in tests the answer
+  began within a second of sending it.
+- A positive number: the recap may run that many seconds longer. If it finishes in
+  time it is kept; if not, it is given up then. Your prompt waits up to that long.
+
+A recap that is given up is lost for that state of the conversation: afterwards its
+session is no longer the last to have used the model, and the guard holds it back.
+
+How long a recap takes depends mostly on how long the model thinks before answering,
+and that varies from one request to the next. Measured on one local reasoning model,
+with the context fully cached: 4 to 17 seconds. So a small value such as `5` saves
+many recaps at the price of an occasional short wait, and no value guarantees that a
+recap finishes.
+
+A recap in the session where the new turn starts is always given up at once, since it
+is outdated. `/recap` is never given up for another session's sake. With
+`recapColdSessions` `true` this option has no effect.
+
+### `language`
+
+Text, up to 60 characters, for example `"German"`. Default: the language of the
+conversation.
+
+The language the recap is written in. It is passed to the model as an instruction, so
+it works as well as the model follows instructions.
+
+### `instructions`
+
+Text, up to 600 characters. Default: none.
+
+Added to the recap question as extra instructions, for example
+`"Mention open pull requests."` or `"Start with the name of the project."`. The
+built-in instructions stay in force: at most two sentences and 40 words, plain text,
+what is being worked on and the current state.
+
+Longer text is cut off at 600 characters. Line breaks are turned into spaces.
+
+### `maxChars`
+
+A whole number from `80` to `2000`. Default `400`.
+
+The longest recap that is shown. A longer answer is cut at a word boundary and ends in
+`…`. The model is asked for 40 words in any case; this is the safety net for when it
+does not comply.
+
+### `showTime`
+
+`true` or `false`. Default `true`.
+
+Whether the time the recap was written is shown at the end of the line. The time
+comes from the message timestamps plugin; without that plugin there is no time,
+whatever this option says. See [The time behind the recap](#the-time-behind-the-recap).
+
+Set it to `false` if you use that plugin but do not want a time on recaps.
+
+### `debugLog`
+
+A file path, for example `"/tmp/auto-recap.log"`. Default: none.
+
+When set, the plugin appends a line to that file whenever its decision about a session
+changes: which session, whether it is on screen, and why a recap is or is not being
+written, for example `decision=terminal is focused`. Requests, results and failures
+are logged as well.
+
+Use it to find out why a recap did not appear. The file contains session and message
+IDs and the plugin's decisions; it never contains conversation or recap text. It grows
+without limit, so remove the option when you are done.
 
 ## Cost
 
 Each recap is one model request that reads the whole session context. Right after a
 turn that context is cached, so the request is short. With a paid provider it is
-still billed, once per finished turn that is followed by time away, in every tab you
-have used. The `providers` option limits automatic recaps to the providers you list,
-and `tabs` limits them to the session on screen.
+still billed: once per finished turn that is followed by time away, and with `tabs`
+once per finished turn of a tab you switch away from.
+
+To limit it: `providers` restricts automatic recaps to the providers you list, `tabs`
+set to `false` restricts them to the session on screen, and `auto` set to `false`
+leaves only `/recap`.
 
 ## Privacy
 
@@ -224,8 +417,11 @@ and `tabs` limits them to the session on screen.
 ## Known limitations
 
 - A session that is on screen in one window and was left in the background in
-  another gets its recap from the second window after `idleMinutes`, even while you
-  are looking at it in the first.
+  another gets its recap written by the second window. It is only shown in a window
+  where you have been away from it long enough.
+- With a server that keeps one conversation cached, a tab gets no recap if you send a
+  prompt in another tab before its recap is finished. `graceSeconds` trades that
+  against a wait.
 - An automatic recap that fails is not tried again until the next turn.
 - A single word wider than the terminal overflows the recap line.
 
