@@ -40,6 +40,8 @@ plugin stops matching, it switches itself off and says so.
   conversation.
 - A recap never holds up your work: if you send a prompt while one is being written,
   it is given up. See [`graceSeconds`](#graceseconds).
+- Nothing is shown while an automatic recap is being written; the line appears when
+  it is ready. Only `/recap` shows "Writing a recap…" in the meantime.
 
 ### When you count as away
 

@@ -112,11 +112,20 @@ const written = (write: Promise<void>) =>
  * on this machine. A window that is closed, or crashes, in the middle of a
  * recap leaves its claim behind; without this check the others would wait for
  * it until the claim expires.
+ *
+ * A claim that carries this process's ID under another name was written by an
+ * earlier run of the plugin in this same window, before it was reloaded. That
+ * run is over, so its claim counts as gone too.
+ *
+ * A process ID can be given to a new, unrelated process after the window is
+ * gone. The claim then looks alive and is honoured until it expires. That is
+ * rare and costs one late recap, so nothing more is done about it.
  */
-const windowAlive = (name: string): boolean => {
+const windowAlive = (name: string, me: string): boolean => {
   const pid = Number(name.split('-')[0])
 
   if (!Number.isInteger(pid) || pid <= 0) return true
+  if (pid === process.pid) return name === me
 
   try {
     process.kill(pid, 0)
@@ -187,6 +196,8 @@ export default Plugin.define({
     let usageLoading = false
     let tickFailures = 0
     let stopTimeUpdates: (() => void) | undefined
+    // The timer that gives a recap up after `graceSeconds`, while it is pending.
+    let graceTimer: ReturnType<typeof setTimeout> | undefined
     let stopped = false
 
     /** The recap line as words, with the time as the last, unbreakable one. */
@@ -254,7 +265,7 @@ export default Plugin.define({
     const claimedElsewhere = (sessionID: string | undefined, key: string | undefined): boolean => {
       const held = sessionID ? claims.bySession[sessionID] : undefined
 
-      return isClaimedElsewhere(held, key, me, Date.now(), CLAIM_TTL_MS) && windowAlive(held!.by)
+      return isClaimedElsewhere(held, key, me, Date.now(), CLAIM_TTL_MS) && windowAlive(held!.by, me)
     }
 
     const snapshot = (sessionID: string | undefined, current: string | undefined): Snapshot => {
@@ -420,7 +431,7 @@ export default Plugin.define({
 
           // Claims left behind by a window that is gone go out with the next one.
           for (const [id, other] of Object.entries(draft.bySession)) {
-            if (now - other.at >= CLAIM_TTL_MS || !windowAlive(other.by)) delete draft.bySession[id]
+            if (now - other.at >= CLAIM_TTL_MS || !windowAlive(other.by, me)) delete draft.bySession[id]
           }
 
           draft.bySession[sessionID] = { key, by: me, at: now }
@@ -433,12 +444,36 @@ export default Plugin.define({
       return claims.bySession[sessionID]?.by === me
     }
 
-    /** Gives the claim back. Not waited for: if it fails, the claim expires by itself. */
+    /**
+     * Gives the claim back. Not waited for. If the write fails, `releaseStale`
+     * gives it back at a later check.
+     */
     const release = (sessionID: string) => {
       if (claims.bySession[sessionID]?.by !== me) return
 
       void updateClaims((draft) => {
         if (draft.bySession[sessionID]?.by === me) delete draft.bySession[sessionID]
+      }).catch(() => {})
+    }
+
+    /**
+     * Gives back every claim of this window that no recap is being written for
+     * any more. A claim can outlive its recap when the write that gives it back
+     * fails, or is confirmed only after the plugin stopped waiting for it. This
+     * window is still running, so the other windows would honour such a claim
+     * until it expires.
+     */
+    const releaseStale = () => {
+      const stale = Object.entries(claims.bySession)
+        .filter(([sessionID, held]) => held.by === me && job?.sessionID !== sessionID)
+        .map(([sessionID]) => sessionID)
+
+      if (stale.length === 0) return
+
+      void updateClaims((draft) => {
+        for (const sessionID of stale) {
+          if (draft.bySession[sessionID]?.by === me) delete draft.bySession[sessionID]
+        }
       }).catch(() => {})
     }
 
@@ -531,8 +566,11 @@ export default Plugin.define({
         }
       } finally {
         clearTimeout(timeout)
+        clearTimeout(graceTimer)
+        graceTimer = undefined
 
-        if (claimed) release(sessionID)
+        // Not while stopping: see `stop`.
+        if (claimed && !stopped) release(sessionID)
 
         job = undefined
 
@@ -624,6 +662,8 @@ export default Plugin.define({
 
       // A new turn in the session being recapped needs the model. Give it up at once.
       if (job !== undefined && !isIdle(job.sessionID)) job.controller.abort()
+
+      releaseStale()
 
       const candidates = orderCandidates(
         current,
@@ -748,7 +788,7 @@ export default Plugin.define({
               }
 
               if (settings.graceMs === 0) giveUp()
-              else setTimeout(giveUp, settings.graceMs)
+              else if (graceTimer === undefined) graceTimer = setTimeout(giveUp, settings.graceMs)
             }
           }
         }
@@ -835,7 +875,15 @@ export default Plugin.define({
 
       stopped = true
       clearInterval(interval)
+      clearTimeout(graceTimer)
       job?.controller.abort()
+
+      // Nothing is written to shared storage here, on purpose. The plugin is
+      // usually stopped because the window is closing, and a write cut short by
+      // the end of the process leaves OpenCode's storage lock behind, which
+      // blocks the other windows' writes for about a minute. A claim that is
+      // left over is harmless: the others see that this window is gone, or that
+      // the plugin was reloaded, and take the recap over.
       context.renderer.off('focus', onFocus)
       context.renderer.off('blur', onBlur)
       context.renderer.keyInput.off('keypress', onInput)
