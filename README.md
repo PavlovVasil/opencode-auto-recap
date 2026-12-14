@@ -35,6 +35,9 @@ plugin stops matching, it switches itself off and says so.
   count as a new state.
 - Recaps are stored, so reopening a session shows its recap at once, without asking
   the model again. The last 40 sessions are kept.
+- The recap is shown on the line above the prompt. See
+  [Known limitations](#known-limitations) for what that looks like in a short
+  conversation.
 - A recap never holds up your work: if you send a prompt while one is being written,
   it is given up. See [`graceSeconds`](#graceseconds).
 
@@ -416,6 +419,14 @@ leaves only `/recap`.
 
 ## Known limitations
 
+- **The recap sits directly above the prompt, not under the last message.** This is by
+  design. OpenCode offers plugins one place in the conversation area, and it is the
+  line above the prompt. In a conversation that fills the screen the recap therefore
+  appears right below the last message. In a conversation shorter than the screen the
+  messages end near the top while the recap stays above the prompt, with empty space
+  in between. Placing it under the last message would mean reaching into OpenCode's
+  internal screen structure, which can change with any release and would make the
+  plugin fragile.
 - A session that is on screen in one window and was left in the background in
   another gets its recap written by the second window. It is only shown in a window
   where you have been away from it long enough.
