@@ -3,8 +3,8 @@
 // file is covered by plain `node --test`.
 
 /**
- * What counts as being away:
- * - `focus`: the terminal window has lost the focus, as in Claude Code.
+ * How it is known that you are away from the session on screen:
+ * - `focus`: the terminal window has lost the focus.
  * - `idle`: no key was pressed for the waiting time.
  * - `auto`: `focus`, once the terminal has reported a focus change at least
  *   once; `idle` until then. Covers terminals that never report focus.
@@ -27,7 +27,10 @@ export interface Settings {
    * waiting time.
    */
   readonly tabs: boolean
-  /** Time that must pass after the last finished turn before a recap is made. */
+  /**
+   * How long you must be away for a recap to be shown. Without focus reporting,
+   * also the silence after which one is written.
+   */
   readonly idleMs: number
   /**
    * A session gets automatic recaps once the user has sent this many messages,
@@ -205,6 +208,8 @@ export interface Snapshot {
   readonly turnEndedAt: number
   /** What the terminal has reported about its focus. */
   readonly focus: Focus
+  /** When the terminal lost the focus. 0 while it has it, or when that is unknown. */
+  readonly blurredAt: number
   /** Latest of: last key press, session opened, plugin started. */
   readonly lastInputAt: number
   /** The session's provider is one that gets automatic recaps. */
@@ -272,32 +277,56 @@ export function isSubstantial(snapshot: Snapshot, settings: Settings): boolean {
 }
 
 /**
- * Why the session does not count as left yet, or undefined when it does.
+ * Why no recap is to be written for the session yet, or undefined when one is.
  *
- * The session on screen follows Claude Code: the waiting time since the last
- * turn must have passed and you must be away, by focus or by key presses.
+ * Writing a recap and showing it are separate. It is written as early as it is
+ * known that you have left: at that moment a model server that keeps one
+ * conversation cached still has this one, so the recap is quick and takes
+ * nothing from whatever you do next. Whether it is then shown depends on how
+ * long you were away: see `absentLongEnough` and `wasAwayLongEnough`.
  *
- * A background tab was left when you switched to another one. Focus and key
- * presses belong to the tab on screen and say nothing about it. Its recap is
- * written at once: right after you leave a tab, a model server that keeps one
- * conversation cached still has this one, so the recap is quick and costs the
- * next conversation nothing. Whether that recap is shown when you come back is
- * a separate matter: see `wasAwayLongEnough`.
+ * - A background tab was left when you switched to another one.
+ * - The session on screen, in a terminal that reports its focus, was left when
+ *   the terminal lost the focus.
+ * - The session on screen, in a terminal that does not report its focus, can
+ *   only be judged by silence: the waiting time must have passed since the last
+ *   turn and since the last key press. Here leaving and having been away long
+ *   enough are the same moment.
  */
 export function notAwayYet(snapshot: Snapshot, settings: Settings): string | undefined {
   if (!snapshot.onScreen) return undefined
-
-  const sinceTurn = snapshot.now - snapshot.turnEndedAt
-
-  if (sinceTurn < settings.idleMs) return `turn ended ${Math.floor(sinceTurn / 1000)}s ago`
 
   if (usesFocus(settings.trigger, snapshot.focus)) {
     return snapshot.focus !== 'blurred' ? 'terminal is focused' : undefined
   }
 
+  const sinceTurn = snapshot.now - snapshot.turnEndedAt
+
+  if (sinceTurn < settings.idleMs) return `turn ended ${Math.floor(sinceTurn / 1000)}s ago`
+
   const sinceInput = snapshot.now - snapshot.lastInputAt
 
   return sinceInput < settings.idleMs ? `key pressed ${Math.floor(sinceInput / 1000)}s ago` : undefined
+}
+
+/**
+ * True when you have been away from the session on screen for the waiting
+ * time, so that a recap of it may be shown. A recap after a glance at another
+ * window would only be noise.
+ *
+ * With focus reporting, the time is counted from the moment the terminal lost
+ * the focus. It does not matter when the turn finished: leave during a long
+ * job and come back just after it ends, and you were away for all of it.
+ * Without focus reporting, being away is judged by silence, as in `notAwayYet`.
+ */
+export function absentLongEnough(snapshot: Snapshot, settings: Settings): boolean {
+  if (!snapshot.onScreen) return false
+
+  if (usesFocus(settings.trigger, snapshot.focus)) {
+    return snapshot.focus === 'blurred' && snapshot.blurredAt > 0 && snapshot.now - snapshot.blurredAt >= settings.idleMs
+  }
+
+  return notAwayYet(snapshot, settings) === undefined
 }
 
 /**

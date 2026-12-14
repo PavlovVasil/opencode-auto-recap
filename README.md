@@ -1,7 +1,7 @@
 # OpenCode Auto Recap
 
-An [OpenCode](https://opencode.ai) terminal plugin that follows Claude Code's session
-recap. When you switch away from a session for a few minutes, a one or two sentence
+An [OpenCode](https://opencode.ai) terminal plugin modelled on Claude Code's session
+recap. When you have been away from a session for a few minutes, a one or two sentence
 recap is waiting above the prompt when you come back:
 
 ```
@@ -17,14 +17,21 @@ plugin stops matching, it switches itself off and says so.
 
 ## How it works
 
-- A recap is written when a session's turn has finished and you are away from it. It
-  is written in the background, so it is ready when you come back.
-- For the session on screen, "away" follows Claude Code: `idleMinutes` (3 by default)
-  have passed since the last finished turn and the terminal window has lost the
-  focus. See [When you count as away](#when-you-count-as-away) for terminals that do
-  not report their focus.
-- For a session tab in the background, "away" means you switched to another tab. See
-  [Session tabs](#session-tabs).
+- **Written when you leave, shown if you stayed away.** A recap is written as soon as
+  you leave a session whose turn has finished: when the terminal window loses the
+  focus, or when you switch to another session tab. If the session is still answering
+  when you leave, the recap is written when the answer is complete. It is shown only
+  if you then stay away for `idleMinutes` (3 by default).
+- **Why it is written so early.** At the moment you leave, the model still has the
+  conversation cached, so the recap takes seconds and is ready before you are back.
+  Waiting would gain nothing and, with a model server that keeps one conversation
+  cached, would often make the recap impossible.
+- **Why it is not always shown.** A recap after a glance at another window would be
+  noise. Come back within `idleMinutes` and you see nothing. The recap is kept, and
+  shown the next time you have been away long enough.
+- **What counts is your absence, not the age of the answer.** Leave during a ten-minute
+  job and come back a minute after it ends: you were away ten minutes, and the recap
+  is there. Read an answer for ten minutes and look away for twenty seconds: nothing.
 - The session must be worth recapping: at least `minUserMessages` messages of yours
   (3 by default), or at least `minWorkMinutes` of work by the model (3 by default),
   whichever comes first. See [Which sessions get a recap](#which-sessions-get-a-recap).
@@ -43,6 +50,15 @@ plugin stops matching, it switches itself off and says so.
   it is given up. See [`graceSeconds`](#graceseconds).
 - Nothing is shown while an automatic recap is being written; the line appears when
   it is ready. Only `/recap` shows "Writing a recap…" in the meantime.
+- In a terminal that does not report its focus, the plugin cannot tell when you
+  leave. See [When you count as away](#when-you-count-as-away).
+
+**How this differs from Claude Code.** Claude Code writes a recap once three minutes
+have passed since the last finished turn and the terminal is unfocused. This plugin
+measures your absence instead of the age of the answer, for two reasons: under Claude
+Code's rule, time away during a long job does not count, and a short glance away from
+an old answer does. The result you see is the same in the common case, an answer
+finishes, you leave for a while, a recap is waiting.
 
 ### Which sessions get a recap
 
@@ -84,23 +100,29 @@ is about how long you are away. `/recap` ignores both thresholds.
 
 ### When you count as away
 
-This is about the session on screen. The `trigger` option decides:
+This is about the session on screen, and about how the plugin learns that you left
+it. The `trigger` option decides:
 
-| `trigger` | You are away when |
-| --- | --- |
-| `focus` | the terminal window has lost the focus. This is what Claude Code does. While the terminal has the focus no recap is written, however long you wait. |
-| `idle` | no key was pressed for `idleMinutes`. Focus plays no part. |
-| `auto` (default) | as `focus`, once the terminal has reported a focus change at least once in this window. Until then, as `idle`. |
+| `trigger` | How the plugin knows you are away | Recap written | Recap shown |
+| --- | --- | --- | --- |
+| `focus` | The terminal window has lost the focus. | At once, if the turn has finished. | Once the terminal has been unfocused for `idleMinutes`. |
+| `idle` | No key was pressed for `idleMinutes`, and that long has passed since the last turn. | Then. | Then, at once. |
+| `auto` (default) | As `focus`, once the terminal has reported a focus change at least once in this window. Until then, as `idle`. | | |
+
+With `focus`, the plugin sees the moment you leave, so it can write the recap right
+away and decide later whether to show it. With `idle` it only sees silence: it cannot
+tell reading from being away until the silence has lasted, so writing and showing
+happen together, after the wait.
 
 Focus comes from the terminal's focus reporting, and not every setup delivers it. A
 terminal that never reports its focus would never count as unfocused, so with
-`focus` only `/recap` would work there. `auto` covers that case. Its one difference
-from Claude Code: before your first window switch, sitting at the terminal without
-typing for `idleMinutes` also produces a recap.
+`focus` only `/recap` would work there. `auto` covers that case: until the terminal
+has reported a focus change, sitting at it without typing for `idleMinutes` produces
+a recap.
 
 | Terminal | Focus reporting |
 | --- | --- |
-| Ptyxis, kitty | Works (tested). |
+| Ptyxis, kitty, kitty with tmux | Works (tested). |
 | GNOME Terminal | Reported as supported by OpenCode; not confirmed. |
 | iTerm2, Ghostty, WezTerm, Alacritty, VS Code | Reported to work; not tested here. |
 | Apple Terminal | Unclear; reports conflict. |
@@ -108,17 +130,10 @@ typing for `idleMinutes` also produces a recap.
 
 ### Session tabs
 
-With several session tabs open, each tab behaves like a terminal of its own.
+With several session tabs open, each tab behaves like a terminal of its own, by the
+same rule: the recap of a tab is written when you switch to another tab, and shown
+when you come back if you were away from it for `idleMinutes`.
 
-- **Written when you leave.** The recap of a tab is written as soon as you switch to
-  another tab, provided its turn has finished. If the tab is still answering when you
-  leave, the recap is written when the answer is complete. The reason for not waiting:
-  at that moment a model server that keeps one conversation cached still has this
-  one, so the recap is quick and takes nothing away from the tab you move to.
-- **Shown after a real absence.** When you come back, the recap is shown only if you
-  were away from the tab for `idleMinutes`. Switch away and straight back, and you
-  see nothing: a recap of what you read a moment ago would only be noise. The recap
-  is kept, and shown once you have been away long enough.
 - **One at a time.** The session on screen comes first, then the background tabs, the
   most recently finished first.
 - **Only tabs this window has shown.** A window writes background recaps for tabs
@@ -144,7 +159,8 @@ Sessions on a different model are ignored: they do not touch this model's cache.
 
 In practice: you finish a turn in tab A and switch to tab B. Tab A's recap is written
 right then, while A is still cached. Once you send a prompt in tab B, the cache
-belongs to B, and A gets no further recap until it runs a turn of its own.
+belongs to B, and A gets no further recap until it runs a turn of its own. This is
+why recaps are written the moment you leave and not after a wait.
 
 `/recap` skips the guard. [`recapColdSessions`](#recapcoldsessions) switches the second
 condition off.
@@ -278,13 +294,15 @@ Set it to `false` if you only ever want recaps on demand.
 
 `"focus"`, `"idle"` or `"auto"`. Default `"auto"`.
 
-What counts as being away from the session on screen. It has no effect on background
-tabs, which count as left when you switch away from them.
+How the plugin learns that you are away from the session on screen. It has no effect
+on background tabs, which count as left when you switch away from them.
 
-- `"focus"`: the terminal window has lost the focus. Exactly Claude Code's rule. Use it
-  if your terminal reports focus and you never want a recap while you sit in front of
+- `"focus"`: the terminal window has lost the focus. The recap is written at that
+  moment and shown once the terminal has been unfocused for `idleMinutes`. Use it if
+  your terminal reports focus and you never want a recap while you sit in front of
   it.
-- `"idle"`: no key was pressed for `idleMinutes`. Use it if your terminal does not
+- `"idle"`: no key was pressed for `idleMinutes`, and that long has passed since the
+  last turn. The recap is written and shown then. Use it if your terminal does not
   report focus, or if you want a recap after reading for a while without switching
   windows. Mouse scrolling does not count as a key press.
 - `"auto"`: `"focus"` once the terminal has reported a focus change in this window,
@@ -296,14 +314,18 @@ See [When you count as away](#when-you-count-as-away).
 
 A number from `0.05` to `1440`. Default `3`. Fractions are allowed: `0.5` is 30 seconds.
 
-The waiting time. It is used in three places:
+How long you must be away from a session for its recap to be shown.
 
-- For the session on screen, this much time must have passed since its last finished
-  turn before a recap is written.
-- With `trigger` `"idle"`, and with `"auto"` before the first focus report, this is
-  also how long no key may have been pressed.
-- For a background tab, this is how long you must have been away from it for its
-  recap to be shown when you return. The recap itself is written earlier.
+- With focus reporting, it is counted from the moment the terminal lost the focus.
+- For a session tab in the background, it is counted from the moment you switched to
+  another tab.
+- Without focus reporting (`trigger` `"idle"`, or `"auto"` before the first focus
+  report), it is the time without a key press, and also the time that must have
+  passed since the last turn.
+
+It does not delay the writing of a recap where the plugin can see you leave; only the
+showing. So a larger value does not mean fewer requests to the model, it means recaps
+appear only after longer absences.
 
 Raise it if recaps appear after absences that feel too short to you. Lower it if you
 switch between tasks quickly.
@@ -357,6 +379,7 @@ looking at it and count as away.
 
 Set it to `false` if you pay per request and switch tabs often: with `true`, leaving a
 tab after a new turn costs one request each time, also when you return right away.
+Leaving the terminal window costs a request in the same way, with or without tabs.
 
 See [Session tabs](#session-tabs).
 
@@ -466,14 +489,19 @@ without limit, so remove the option when you are done.
 
 ## Cost
 
-Each recap is one model request that reads the whole session context. Right after a
-turn that context is cached, so the request is short. With a paid provider it is
-still billed: once per finished turn that is followed by time away, and with `tabs`
-once per finished turn of a tab you switch away from.
+Each recap is one model request that reads the whole session context. It is made right
+after a turn, when that context is cached, so the request is short. With a paid
+provider it is still billed.
+
+A recap is written once for every finished turn that you leave: by switching away from
+the terminal, or, with `tabs`, by switching to another tab. That includes short
+absences, since the recap is written when you leave and only its showing waits for
+`idleMinutes`. A turn you follow with another prompt without leaving costs nothing.
 
 To limit it: `providers` restricts automatic recaps to the providers you list, `tabs`
-set to `false` restricts them to the session on screen, and `auto` set to `false`
-leaves only `/recap`.
+set to `false` restricts them to the session on screen, `trigger` set to `"idle"`
+writes a recap only after `idleMinutes` of silence, and `auto` set to `false` leaves
+only `/recap`.
 
 ## Privacy
 

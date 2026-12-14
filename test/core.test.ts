@@ -11,6 +11,7 @@ import {
   isProviderAllowed,
   isSubstantial,
   isOtherSessionRunning,
+  absentLongEnough,
   notAwayYet,
   orderCandidates,
   prune,
@@ -41,6 +42,7 @@ const ready: Snapshot = {
   workMs: 0,
   turnEndedAt: 1_000_000 - settings.idleMs,
   focus: 'blurred',
+  blurredAt: 1_000_000 - settings.idleMs,
   lastInputAt: 1_000_000 - settings.idleMs,
   providerAllowed: true,
   recapKey: undefined,
@@ -140,7 +142,7 @@ test('decide: each blocking condition waits', () => {
   assert.equal(reason({ focus: 'focused' }), 'terminal is focused')
   assert.equal(reason({ focus: 'unknown', lastInputAt: ready.now - 2000 }), 'key pressed 2s ago')
   assert.equal(reason({ providerAllowed: false }), 'provider not listed')
-  assert.equal(reason({ turnEndedAt: ready.now - 1000 }), 'turn ended 1s ago')
+  assert.equal(reason({ focus: 'unknown', turnEndedAt: ready.now - 1000 }), 'turn ended 1s ago')
   assert.equal(reason({ otherSessionRunning: true }), 'another session is running')
   assert.equal(reason({ lastToUseModel: false }), 'another session used the model last')
 })
@@ -255,13 +257,39 @@ test('decide: an outdated recap or attempt does not block a new one', () => {
   assert.equal(decide({ ...ready, attemptedKey: 'msg_1' }, settings).type, 'generate')
 })
 
-test('decide: the time is counted from the end of the last turn', () => {
-  const justEnded = { ...ready, turnEndedAt: ready.now }
+test('with focus reporting: the recap is written the moment the terminal loses the focus', () => {
+  // The turn has only just finished and the focus was only just lost.
+  const justLeft: Snapshot = { ...ready, turnEndedAt: ready.now, blurredAt: ready.now, lastInputAt: ready.now }
 
-  assert.equal(decide(justEnded, settings).type, 'wait')
-  assert.equal(decide({ ...justEnded, now: ready.now + settings.idleMs - 1 }, settings).type, 'wait')
-  assert.equal(decide({ ...justEnded, now: ready.now + settings.idleMs }, settings).type, 'generate')
-  assert.equal(decide({ ...ready, turnEndedAt: 0 }, settings).type, 'generate')
+  assert.equal(decide(justLeft, settings).type, 'generate')
+  assert.equal(decide({ ...justLeft, focus: 'focused', blurredAt: 0 }, settings).type, 'wait')
+  // Not while the session is still answering.
+  assert.equal(decide({ ...justLeft, idle: false }, settings).type, 'wait')
+})
+
+test('with focus reporting: the recap is shown after the waiting time away', () => {
+  const left = (ago: number): Snapshot => ({ ...ready, blurredAt: ready.now - ago })
+
+  assert.equal(absentLongEnough(left(20_000), settings), false, 'a glance at another window')
+  assert.equal(absentLongEnough(left(settings.idleMs - 1), settings), false)
+  assert.equal(absentLongEnough(left(settings.idleMs), settings), true)
+  // When the turn finished does not matter: away during a long job counts.
+  assert.equal(absentLongEnough({ ...left(600_000), turnEndedAt: ready.now - 1000 }, settings), true)
+  // An old answer does not make a short absence long.
+  assert.equal(absentLongEnough({ ...left(20_000), turnEndedAt: 0 }, settings), false)
+  assert.equal(absentLongEnough({ ...ready, focus: 'focused', blurredAt: 0 }, settings), false)
+  assert.equal(absentLongEnough({ ...left(600_000), onScreen: false }, settings), false, 'tabs have their own rule')
+})
+
+test('without focus reporting: silence since the turn and since the last key decides both', () => {
+  const quiet: Snapshot = { ...ready, focus: 'unknown', blurredAt: 0, turnEndedAt: ready.now, lastInputAt: 0 }
+
+  assert.equal(decide(quiet, settings).type, 'wait')
+  assert.equal(decide({ ...quiet, now: ready.now + settings.idleMs - 1 }, settings).type, 'wait')
+  assert.equal(decide({ ...quiet, now: ready.now + settings.idleMs }, settings).type, 'generate')
+  assert.equal(absentLongEnough(quiet, settings), false)
+  assert.equal(absentLongEnough({ ...quiet, now: ready.now + settings.idleMs }, settings), true)
+  assert.equal(absentLongEnough({ ...quiet, turnEndedAt: 0, lastInputAt: ready.now - 1000 }, settings), false)
 })
 
 test('decide: no recap while the terminal has the focus, however long', () => {
@@ -309,13 +337,13 @@ test('trigger idle: key presses decide, focus does not', () => {
   assert.equal(decide({ ...quiet, focus: 'blurred', lastInputAt: ready.now - 1000 }, idleOnly).type, 'wait')
 })
 
-test('trigger: the wait after the last turn applies in every mode', () => {
-  for (const trigger of ['focus', 'idle', 'auto']) {
-    const mode = readSettings({ trigger })
-    const justEnded: Snapshot = { ...ready, turnEndedAt: ready.now - 1000, lastInputAt: 0 }
+test('trigger: the wait after the last turn applies only where focus is not reported', () => {
+  const justEnded: Snapshot = { ...ready, turnEndedAt: ready.now - 1000, lastInputAt: 0 }
 
-    assert.equal(decide(justEnded, mode).type, 'wait', trigger)
-  }
+  assert.equal(decide(justEnded, readSettings({ trigger: 'idle' })).type, 'wait')
+  assert.equal(decide({ ...justEnded, focus: 'unknown' }, readSettings({ trigger: 'auto' })).type, 'wait')
+  assert.equal(decide(justEnded, readSettings({ trigger: 'focus' })).type, 'generate')
+  assert.equal(decide(justEnded, readSettings({ trigger: 'auto' })).type, 'generate')
 })
 
 test('background tab: its recap is written as soon as it is left', () => {
@@ -334,12 +362,13 @@ test('background tab: its recap is written as soon as it is left', () => {
   assert.equal(notAwayYet(left, settings), undefined)
 })
 
-test('notAwayYet: the session on screen keeps the rule of Claude Code', () => {
+test('notAwayYet: when a recap is written for the session on screen', () => {
   const shown: Snapshot = { ...ready, onScreen: true }
 
   assert.equal(notAwayYet(shown, settings), undefined)
-  assert.equal(notAwayYet({ ...shown, turnEndedAt: ready.now - 1000 }, settings), 'turn ended 1s ago')
+  assert.equal(notAwayYet({ ...shown, turnEndedAt: ready.now - 1000 }, settings), undefined, 'focus lost is enough')
   assert.equal(notAwayYet({ ...shown, focus: 'focused' }, settings), 'terminal is focused')
+  assert.equal(notAwayYet({ ...shown, focus: 'unknown', turnEndedAt: ready.now - 1000 }, settings), 'turn ended 1s ago')
   assert.equal(notAwayYet({ ...shown, focus: 'unknown', lastInputAt: ready.now - 5000 }, settings), 'key pressed 5s ago')
 })
 

@@ -2,14 +2,15 @@
 //
 // Auto recap for the OpenCode terminal UI.
 //
-// Follows Claude Code's session recap: once a few minutes have passed since the
-// last finished turn and you are away, the plugin asks the session's model for a
-// one or two sentence recap and shows it above the prompt, ready for when you
-// come back. "Away" means the terminal window has lost the focus, or, in a
-// terminal that does not report its focus, that no key was pressed for a while.
-// A session tab that is open in the background has its recap written when you
-// leave it, while the model still has it cached, and shown when you come back
-// after having been away for that long.
+// Modelled on Claude Code's session recap: when you have been away from a session
+// for a few minutes, a one or two sentence recap is waiting above the prompt when
+// you come back.
+//
+// The recap is written when you leave: when the terminal window loses the focus,
+// or when you switch to another session tab. At that moment the model still has
+// the conversation cached. It is shown only if you then stay away for the waiting
+// time. In a terminal that does not report its focus, being away is judged by
+// silence instead: no key pressed for the waiting time.
 // The question goes through `session.generate`, which answers from the session's
 // context without adding anything to the transcript.
 import { appendFileSync } from 'node:fs'
@@ -25,7 +26,7 @@ import {
   isLastToUseModel,
   isProviderAllowed,
   isOtherSessionRunning,
-  notAwayYet,
+  absentLongEnough,
   orderCandidates,
   prune,
   readSettings,
@@ -190,6 +191,8 @@ export default Plugin.define({
     const lastLogged = new Map<string, string>()
     // Unknown until the terminal reports a focus change.
     let focus: Focus = 'unknown'
+    // When the terminal lost the focus; 0 while it has it.
+    let blurredAt = 0
     // Last key press. Opening a session and starting the plugin count as well.
     let lastInput = Date.now()
     let shownSession: string | undefined
@@ -288,6 +291,7 @@ export default Plugin.define({
         workMs: workTime(messages),
         turnEndedAt: sessionID ? turnEndedAt(sessionID) : 0,
         focus,
+        blurredAt,
         lastInputAt: lastInput,
         providerAllowed: isProviderAllowed(settings.providers, sessionID ? modelOf(sessionID)?.providerID : undefined),
         recapKey: sessionID ? saved.bySession[sessionID]?.key : undefined,
@@ -366,16 +370,16 @@ export default Plugin.define({
 
     /**
      * Notes that a recap for the session's present state may be shown. That is
-     * the case when you have just come back to it after a long absence, and when
-     * it is on screen and you count as away, which is when Claude Code would
-     * show one.
+     * the case when you have just come back to its tab after a long absence, and
+     * when it is on screen and you have been away from the terminal for the
+     * waiting time. Once noted, it stays shown until the conversation moves on.
      */
     const reveal = (state: Snapshot) => {
       const sessionID = state.sessionID
 
       if (sessionID === undefined || state.stateKey === undefined || !state.onScreen) return
 
-      if (returned.delete(sessionID) || (state.idle && notAwayYet(state, settings) === undefined)) {
+      if (returned.delete(sessionID) || (state.idle && absentLongEnough(state, settings))) {
         revealed.set(sessionID, state.stateKey)
       }
     }
@@ -731,9 +735,14 @@ export default Plugin.define({
 
     const onFocus = () => {
       focus = 'focused'
+      blurredAt = 0
       tick()
     }
     const onBlur = () => {
+      // A terminal may report the loss of focus more than once. The absence is
+      // counted from the first report.
+      if (focus !== 'blurred') blurredAt = Date.now()
+
       focus = 'blurred'
       tick()
     }
