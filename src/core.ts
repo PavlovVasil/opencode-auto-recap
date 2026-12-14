@@ -264,8 +264,10 @@ export function decide(snapshot: Snapshot, settings: Settings): Decision {
  *   several exchanges, however short each one is.
  * - The model has worked in it for `minWorkMs`. This catches a job: one prompt
  *   that starts minutes of work, which is when the user looks away and a recap
- *   helps most. In a sample of real sessions, the first or second turn lasted
- *   three minutes or longer in 20 of 28.
+ *   helps most. In the 28 Claude Code sessions of the Trace Commons agent
+ *   traces dataset (huggingface.co/datasets/trace-commons/agent-traces,
+ *   December 2026), the first or second turn lasted three minutes or longer
+ *   in 20.
  *
  * Both are kept because people work differently, step by step or by handing
  * over whole tasks, and models differ in speed by an order of magnitude. Each

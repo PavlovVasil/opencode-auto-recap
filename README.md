@@ -75,9 +75,12 @@ Why both, and not one:
 
 - **Messages alone miss long jobs.** You send one prompt, the model works for a
   quarter of an hour, and by the count of your messages the session is "too short".
-  That is the session where you looked away and a recap helps most. In a sample of
-  real sessions, the first or second turn lasted three minutes or longer in 20 of
-  28.
+  That is the session where you looked away and a recap helps most. In the
+  28 Claude Code sessions of the open
+  [Trace Commons agent traces](https://huggingface.co/datasets/trace-commons/agent-traces)
+  dataset, as of December 2026, the first or second turn lasted three minutes or
+  longer in 20. It is a small sample, and a turn's length there includes time spent
+  waiting for approvals.
 - **Work alone misses conversations.** With a fast model, a long back-and-forth of
   quick answers never adds up to much working time, yet after twenty exchanges you may
   well have lost the thread.
@@ -176,10 +179,10 @@ Both are also in the command palette.
 
 ## Install
 
-The plugin is installed from GitHub; it is not on npm. Either let OpenCode register it:
+Either let OpenCode register the plugin:
 
 ```sh
-opencode plugin add 'github:PavlovVasil/opencode-auto-recap#main'
+opencode plugin add opencode-auto-recap
 ```
 
 or add it by hand to the `plugins` array in `cli.json` (`~/.config/opencode/cli.json`
@@ -187,7 +190,7 @@ on Linux and macOS):
 
 ```json
 {
-  "plugins": ["github:PavlovVasil/opencode-auto-recap#main"]
+  "plugins": ["opencode-auto-recap@latest"]
 }
 ```
 
@@ -200,17 +203,21 @@ when the terminal is connected to a remote server. The plugin does all its work 
 terminal; its server part is empty and exists only so that the first way works. Use
 one of the two, not both.
 
+To run the development version instead, use `github:PavlovVasil/opencode-auto-recap#main`
+in place of the package name.
+
 ### Updating
 
-With `#main` the entry follows the branch, but OpenCode does not look for new commits
-on every start. To get them at once:
+OpenCode does not look for a new version on every start. To get one at once:
 
 ```sh
 opencode plugin check
-opencode plugin update 'github:PavlovVasil/opencode-auto-recap#main'
+opencode plugin update opencode-auto-recap
 ```
 
-Then restart OpenCode. Without a name, `opencode plugin update` updates every plugin.
+Use the entry exactly as `opencode plugin check` lists it. Then restart OpenCode: a
+plugin is loaded when OpenCode starts, and opening a new session does not reload it.
+Without a name, `opencode plugin update` updates every plugin.
 
 ## The time behind the recap
 
@@ -246,7 +253,7 @@ The plugin works without any. To set one, write the plugin's entry as an object 
 {
   "plugins": [
     {
-      "package": "github:PavlovVasil/opencode-auto-recap#main",
+      "package": "opencode-auto-recap@latest",
       "options": {
         "idleMinutes": 5,
         "providers": ["ollama"]
