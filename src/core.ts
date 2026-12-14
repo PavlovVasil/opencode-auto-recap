@@ -21,6 +21,11 @@ export interface Settings {
   readonly auto: boolean
   /** What counts as being away. */
   readonly trigger: Trigger
+  /**
+   * Also write recaps for session tabs that are open but not on screen, once
+   * they have been left for the waiting time.
+   */
+  readonly tabs: boolean
   /** Time that must pass after the last finished turn before a recap is made. */
   readonly idleMs: number
   /** Sessions with fewer turns (messages from the user) get no automatic recap. */
@@ -83,6 +88,7 @@ export function readSettings(options: Readonly<Record<string, unknown>> | undefi
   return {
     auto: raw.auto !== false,
     trigger: TRIGGERS.includes(raw.trigger as Trigger) ? (raw.trigger as Trigger) : DEFAULTS.trigger,
+    tabs: raw.tabs !== false,
     idleMs: Math.round(numberIn(raw.idleMinutes, 0.05, 24 * 60, DEFAULTS.idleMinutes) * 60_000),
     minUserMessages: Math.floor(numberIn(raw.minUserMessages, 1, 1000, DEFAULTS.minUserMessages)),
     maxChars: Math.floor(numberIn(raw.maxChars, 80, 2000, DEFAULTS.maxChars)),
@@ -137,8 +143,17 @@ export interface Snapshot {
   readonly now: number
   /** Automatic recaps are switched on. */
   readonly auto: boolean
-  /** The session on screen, if any. */
+  /** The session this snapshot is about, if any. */
   readonly sessionID: string | undefined
+  /**
+   * The session is the one on screen in this window. False for a session tab
+   * that is open in the background.
+   */
+  readonly onScreen: boolean
+  /** When a background tab was last on screen in this window. */
+  readonly leftScreenAt: number
+  /** Another window is already writing a recap for this state. */
+  readonly claimedElsewhere: boolean
   /** The session and all its subagents are idle. */
   readonly idle: boolean
   readonly stateKey: string | undefined
@@ -180,6 +195,7 @@ export function decide(snapshot: Snapshot, settings: Settings): Decision {
   if (!snapshot.providerAllowed) return wait('provider not listed')
   if (snapshot.recapKey === snapshot.stateKey) return wait('recap is current')
   if (snapshot.attemptedKey === snapshot.stateKey) return wait('already tried for this state')
+  if (snapshot.claimedElsewhere) return wait('another window is writing it')
   if (snapshot.otherSessionRunning) return wait('another session is running')
   if (!snapshot.lastToUseModel && !settings.recapColdSessions) {
     return wait('another session used the model last')
@@ -189,7 +205,13 @@ export function decide(snapshot: Snapshot, settings: Settings): Decision {
 
   if (sinceTurn < settings.idleMs) return wait(`turn ended ${Math.floor(sinceTurn / 1000)}s ago`)
 
-  if (usesFocus(settings.trigger, snapshot.focus)) {
+  if (!snapshot.onScreen) {
+    // A background tab: you left it when you switched to another tab. Focus and
+    // key presses belong to the tab on screen and say nothing about this one.
+    const sinceLeft = snapshot.now - snapshot.leftScreenAt
+
+    if (sinceLeft < settings.idleMs) return wait(`tab left ${Math.floor(sinceLeft / 1000)}s ago`)
+  } else if (usesFocus(settings.trigger, snapshot.focus)) {
     if (snapshot.focus !== 'blurred') return wait('terminal is focused')
   } else {
     const sinceInput = snapshot.now - snapshot.lastInputAt
@@ -209,6 +231,44 @@ export function usesFocus(trigger: Trigger, focus: Focus): boolean {
   if (trigger === 'idle') return false
 
   return focus !== 'unknown'
+}
+
+/** A window's note that it is writing the recap for one state of a session. */
+export interface Claim {
+  readonly key: string
+  readonly by: string
+  readonly at: number
+}
+
+/**
+ * True when another window holds a claim on this state that is still fresh.
+ * Session tabs are shared between windows, so without this every open window
+ * would ask for the same recap.
+ */
+export function isClaimedElsewhere(
+  claim: Claim | undefined,
+  key: string | undefined,
+  me: string,
+  now: number,
+  ttlMs: number,
+): boolean {
+  return claim !== undefined && key !== undefined && claim.key === key && claim.by !== me && now - claim.at < ttlMs
+}
+
+/**
+ * The order in which sessions are considered: the one on screen first, then the
+ * background tabs, the most recently finished first. No session twice.
+ */
+export function orderCandidates(
+  current: string | undefined,
+  background: readonly { readonly id: string; readonly turnEndedAt: number }[],
+): string[] {
+  const rest = [...background]
+    .sort((a, b) => b.turnEndedAt - a.turnEndedAt)
+    .map((entry) => entry.id)
+    .filter((id) => id !== current)
+
+  return [...new Set(current === undefined ? rest : [current, ...rest])]
 }
 
 /** True when sessions of this provider get automatic recaps. */

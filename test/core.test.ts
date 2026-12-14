@@ -6,9 +6,11 @@ import {
   countUserMessages,
   decide,
   findTimestampService,
+  isClaimedElsewhere,
   isLastToUseModel,
   isProviderAllowed,
   isOtherSessionRunning,
+  orderCandidates,
   prune,
   readSettings,
   recapTime,
@@ -27,6 +29,9 @@ const ready: Snapshot = {
   now: 1_000_000,
   auto: true,
   sessionID: 'ses_1',
+  onScreen: true,
+  leftScreenAt: 0,
+  claimedElsewhere: false,
   idle: true,
   stateKey: 'msg_9',
   userMessages: 3,
@@ -45,6 +50,7 @@ test('settings: defaults', () => {
   assert.deepEqual(settings, {
     auto: true,
     trigger: 'auto',
+    tabs: true,
     idleMs: 180_000,
     minUserMessages: 3,
     maxChars: 400,
@@ -254,6 +260,75 @@ test('trigger: the wait after the last turn applies in every mode', () => {
   }
 })
 
+test('background tab: recapped once it has been left for the waiting time', () => {
+  const justLeft: Snapshot = { ...ready, onScreen: false, leftScreenAt: ready.now - 1000, turnEndedAt: 0 }
+  const reason = (state: Snapshot) => {
+    const decision = decide(state, settings)
+
+    return decision.type === 'wait' ? decision.reason : 'generate'
+  }
+
+  assert.equal(reason(justLeft), 'tab left 1s ago')
+  assert.equal(reason({ ...justLeft, leftScreenAt: ready.now - settings.idleMs }), 'generate')
+  // A turn that has just finished in the background still waits its own time.
+  assert.equal(reason({ ...justLeft, leftScreenAt: 0, turnEndedAt: ready.now - 1000 }), 'turn ended 1s ago')
+})
+
+test('background tab: focus and key presses of the tab on screen do not matter', () => {
+  const left: Snapshot = { ...ready, onScreen: false, leftScreenAt: 0, turnEndedAt: 0 }
+
+  for (const trigger of ['focus', 'idle', 'auto']) {
+    const mode = readSettings({ trigger })
+
+    assert.equal(decide({ ...left, focus: 'focused', lastInputAt: ready.now }, mode).type, 'generate', trigger)
+    assert.equal(decide({ ...left, focus: 'unknown', lastInputAt: ready.now }, mode).type, 'generate', trigger)
+  }
+})
+
+test('background tab: the other rules still apply', () => {
+  const left: Snapshot = { ...ready, onScreen: false, leftScreenAt: 0, turnEndedAt: 0 }
+  const blocked = (change: Partial<Snapshot>) => decide({ ...left, ...change }, settings).type === 'wait'
+
+  assert.equal(blocked({}), false)
+  assert.equal(blocked({ idle: false }), true)
+  assert.equal(blocked({ userMessages: 2 }), true)
+  assert.equal(blocked({ providerAllowed: false }), true)
+  assert.equal(blocked({ recapKey: 'msg_9' }), true)
+  assert.equal(blocked({ lastToUseModel: false }), true)
+  assert.equal(blocked({ otherSessionRunning: true }), true)
+  assert.equal(blocked({ auto: false }), true)
+})
+
+test('claims: another window that is writing the recap is left alone', () => {
+  const claim = { key: 'msg_9', by: 'window-b', at: 1000 }
+
+  assert.equal(isClaimedElsewhere(claim, 'msg_9', 'window-a', 2000, 60_000), true)
+  assert.equal(isClaimedElsewhere(claim, 'msg_9', 'window-b', 2000, 60_000), false, 'my own claim')
+  assert.equal(isClaimedElsewhere(claim, 'msg_10', 'window-a', 2000, 60_000), false, 'an older state')
+  assert.equal(isClaimedElsewhere(claim, 'msg_9', 'window-a', 1000 + 60_000, 60_000), false, 'expired')
+  assert.equal(isClaimedElsewhere(undefined, 'msg_9', 'window-a', 2000, 60_000), false)
+  assert.equal(isClaimedElsewhere(claim, undefined, 'window-a', 2000, 60_000), false)
+
+  const decision = decide({ ...ready, claimedElsewhere: true }, settings)
+
+  assert.deepEqual(decision, { type: 'wait', reason: 'another window is writing it' })
+})
+
+test('orderCandidates: the session on screen first, then the latest finished tab', () => {
+  const tabs = [
+    { id: 'old', turnEndedAt: 10 },
+    { id: 'new', turnEndedAt: 30 },
+    { id: 'mid', turnEndedAt: 20 },
+  ]
+
+  assert.deepEqual(orderCandidates('shown', tabs), ['shown', 'new', 'mid', 'old'])
+  assert.deepEqual(orderCandidates(undefined, tabs), ['new', 'mid', 'old'])
+  assert.deepEqual(orderCandidates('mid', tabs), ['mid', 'new', 'old'])
+  assert.deepEqual(orderCandidates('shown', []), ['shown'])
+  assert.deepEqual(orderCandidates(undefined, []), [])
+  assert.deepEqual(orderCandidates('a', [{ id: 'b', turnEndedAt: 1 }, { id: 'b', turnEndedAt: 2 }]), ['a', 'b'])
+})
+
 test('providers: an empty list allows all, otherwise only the listed ones', () => {
   assert.equal(isProviderAllowed([], 'anything'), true)
   assert.equal(isProviderAllowed([], undefined), true)
@@ -270,6 +345,9 @@ test('settings: the new options', () => {
   assert.equal(settings.language, undefined)
   assert.equal(settings.instructions, undefined)
 
+  assert.equal(settings.tabs, true)
+  assert.equal(readSettings({ tabs: false }).tabs, false)
+  assert.equal(readSettings({ tabs: 'no' }).tabs, true)
   assert.equal(readSettings({ auto: false }).auto, false)
   assert.equal(readSettings({ auto: 'no' }).auto, true)
   assert.equal(readSettings({ trigger: 'idle' }).trigger, 'idle')

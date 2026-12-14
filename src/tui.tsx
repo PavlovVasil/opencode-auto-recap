@@ -7,6 +7,8 @@
 // one or two sentence recap and shows it above the prompt, ready for when you
 // come back. "Away" means the terminal window has lost the focus, or, in a
 // terminal that does not report its focus, that no key was pressed for a while.
+// A session tab that is open in the background counts as left once you have been
+// on another tab for that long.
 // The question goes through `session.generate`, which answers from the session's
 // context without adding anything to the transcript.
 import { appendFileSync } from 'node:fs'
@@ -18,15 +20,20 @@ import {
   countUserMessages,
   decide,
   findTimestampService,
+  isClaimedElsewhere,
   isLastToUseModel,
   isProviderAllowed,
   isOtherSessionRunning,
+  orderCandidates,
   prune,
   readSettings,
   recapTime,
   sessionsOnModel,
   stateKey,
+  type Claim,
+  type Decision,
   type Focus,
+  type ModelLike,
   type Recap,
   type SessionLike,
   type Snapshot,
@@ -43,11 +50,19 @@ const USAGE_TTL_MS = 10_000
 // The server lists sessions newest first; the model's last users are among these.
 const USAGE_SESSIONS = 30
 const MAX_SAVED = 40
+// A claim on a recap is honoured for as long as the request may take. After a
+// crash it expires by itself.
+const CLAIM_TTL_MS = REQUEST_TIMEOUT_MS
+// Time for a claim to reach the other windows before it is checked again. Shared
+// storage was measured to arrive within about 200 ms.
+const CLAIM_SETTLE_MS = 600
+// Longest wait for a write to shared storage. A write that never returns must
+// not leave the plugin waiting forever.
+const STORAGE_TIMEOUT_MS = 5_000
 const TITLE = 'Auto recap'
 
 /** What the other sessions on the server are doing with the model. */
 interface Usage {
-  readonly sessionID: string
   readonly at: number
   readonly otherSessionRunning: boolean
   readonly lastToUseModel: boolean
@@ -60,12 +75,32 @@ interface Job {
   readonly controller: AbortController
 }
 
+/** What the slot shows for one session. */
+interface View {
+  text: string
+  time: string
+  working: boolean
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+/** Waits for a storage write, but not forever. */
+const written = (write: Promise<void>) =>
+  Promise.race([
+    write,
+    sleep(STORAGE_TIMEOUT_MS).then(() => {
+      throw new Error('Shared storage did not answer.')
+    }),
+  ])
+
 export default Plugin.define({
   id: 'auto-recap',
   setup(context) {
     const settings = readSettings(context.options)
+    // Tells this window apart from the others that share the same storage.
+    const me = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`
 
-    // Durable: survives restarts and is shared by every open terminal.
+    // Durable: survives restarts and is shared by every open window.
     // What /recap-auto last chose. 'config' means it was never used, so the
     // `auto` option decides.
     const [choice, updateChoice] = context.storage.store('choice', {
@@ -75,40 +110,53 @@ export default Plugin.define({
     const [saved, updateSaved] = context.storage.store('recaps', {
       initial: { bySession: {} as Record<string, Recap> },
     })
-    // What the slot shows right now. A store, so the slot re-renders on change.
-    const [view, setView] = context.storage.memory('view', {
-      initial: { sessionID: '', text: '', time: '', working: false },
+    // Which window is writing which recap. Session tabs are shared between
+    // windows, so each of them would otherwise ask for the same one.
+    const [claims, updateClaims] = context.storage.store('claims', {
+      initial: { bySession: {} as Record<string, Claim> },
+    })
+    // What the slot shows right now, per session. A store, so the slot re-renders
+    // on change.
+    const [views, setViews] = context.storage.memory('views', {
+      initial: { bySession: {} as Record<string, View> },
     })
 
     const attempted = new Map<string, string>()
     // Sessions found cold, with the state they were in. A cold session stays
     // cold until it runs a turn itself, so it is not checked again before that.
     const cold = new Map<string, string>()
-    // When each session last finished a turn, as seen by this terminal.
+    // When each session last finished a turn, as seen by this window.
     const turnEnds = new Map<string, number>()
+    // When each session was last on screen in this window. A background tab is
+    // only recapped by a window that has shown it: the same tabs appear in every
+    // window, and another window may be the one you are reading it in.
+    const lastOnScreen = new Map<string, number>()
+    const usages = new Map<string, Usage>()
+    const lastLogged = new Map<string, string>()
     // Unknown until the terminal reports a focus change.
     let focus: Focus = 'unknown'
     // Last key press. Opening a session and starting the plugin count as well.
     let lastInput = Date.now()
     let shownSession: string | undefined
     let job: Job | undefined
-    let usage: Usage | undefined
     let usageLoading = false
-    let lastLogged = ''
     let tickFailures = 0
     let stopTimeUpdates: (() => void) | undefined
     let stopped = false
 
     /** The recap line as words, with the time as the last, unbreakable one. */
-    const recapWords = (working: boolean, text: string, time: string) =>
-      working
-        ? ['※', 'Writing', 'a', 'recap…']
-        : ['※', 'Recap', '·', ...text.split(' '), ...(time === '' ? [] : [`· ${time}`])]
+    const recapWords = (view: View | undefined) => {
+      if (view === undefined) return []
+      if (view.working) return ['※', 'Writing', 'a', 'recap…']
 
-    const debug = (line: string) => {
-      if (settings.debugLog === undefined || line === lastLogged) return
+      return ['※', 'Recap', '·', ...view.text.split(' '), ...(view.time === '' ? [] : [`· ${view.time}`])]
+    }
 
-      lastLogged = line
+    /** Writes a line to the debug log, once per change and per subject. */
+    const debug = (line: string, subject = '') => {
+      if (settings.debugLog === undefined || lastLogged.get(subject) === line) return
+
+      lastLogged.set(subject, line)
 
       try {
         appendFileSync(settings.debugLog, `${new Date().toISOString()} ${line}\n`)
@@ -128,37 +176,66 @@ export default Plugin.define({
     const isIdle = (sessionID: string) =>
       familyOf(sessionID).every((id) => context.data.session.status(id) === 'idle')
 
-    const snapshot = (sessionID: string | undefined): Snapshot => {
+    const modelOf = (sessionID: string): ModelLike | null | undefined =>
+      context.data.session.get(sessionID)?.model
+
+    const turnEndedAt = (sessionID: string) =>
+      Math.max(
+        context.data.session.get(sessionID)?.time?.idle ?? 0,
+        ...familyOf(sessionID).map((id) => turnEnds.get(id) ?? 0),
+      )
+
+    /**
+     * The session tabs this window writes background recaps for: open tabs that
+     * were on its screen at some point since it started.
+     */
+    const backgroundTabs = (current: string | undefined): string[] => {
+      if (!settings.tabs) return []
+
+      try {
+        if (!context.ui.tabs.enabled()) return []
+
+        return context.ui.tabs
+          .list()
+          .map((tab) => tab.sessionID)
+          .filter((id) => id !== current && lastOnScreen.has(id))
+      } catch {
+        // No tabs in this OpenCode version: the session on screen is all there is.
+        return []
+      }
+    }
+
+    const snapshot = (sessionID: string | undefined, current: string | undefined): Snapshot => {
+      const now = Date.now()
       const messages = sessionID ? context.data.session.message.list(sessionID) : []
-      const turnEnded = sessionID
-        ? Math.max(
-            context.data.session.get(sessionID)?.time?.idle ?? 0,
-            ...familyOf(sessionID).map((id) => turnEnds.get(id) ?? 0),
-          )
-        : 0
-      const known =
-        usage !== undefined && usage.sessionID === sessionID && Date.now() - usage.at <= USAGE_TTL_MS
-          ? usage
-          : undefined
+      const key = stateKey(messages)
+      const usage = sessionID ? usages.get(sessionID) : undefined
+      const known = usage !== undefined && now - usage.at <= USAGE_TTL_MS ? usage : undefined
 
       return {
-        now: Date.now(),
+        now,
         auto: autoOn(),
         sessionID,
+        onScreen: sessionID !== undefined && sessionID === current,
+        leftScreenAt: sessionID ? (lastOnScreen.get(sessionID) ?? 0) : 0,
+        claimedElsewhere: isClaimedElsewhere(
+          sessionID ? claims.bySession[sessionID] : undefined,
+          key,
+          me,
+          now,
+          CLAIM_TTL_MS,
+        ),
         idle: sessionID !== undefined && isIdle(sessionID),
-        stateKey: stateKey(messages),
+        stateKey: key,
         userMessages: countUserMessages(messages),
-        turnEndedAt: turnEnded,
+        turnEndedAt: sessionID ? turnEndedAt(sessionID) : 0,
         focus,
         lastInputAt: lastInput,
-        providerAllowed: isProviderAllowed(
-          settings.providers,
-          sessionID ? context.data.session.get(sessionID)?.model?.providerID : undefined,
-        ),
+        providerAllowed: isProviderAllowed(settings.providers, sessionID ? modelOf(sessionID)?.providerID : undefined),
         recapKey: sessionID ? saved.bySession[sessionID]?.key : undefined,
         attemptedKey: sessionID ? attempted.get(sessionID) : undefined,
         generating: job !== undefined,
-        // Until the server has been asked, assume the model is free. `tick` asks
+        // Until the server has been asked, assume the model is free. `check` asks
         // before it lets a recap start.
         otherSessionRunning: known?.otherSessionRunning ?? false,
         lastToUseModel: known?.lastToUseModel ?? true,
@@ -189,14 +266,14 @@ export default Plugin.define({
 
       try {
         const family = new Set(familyOf(sessionID))
-        const onModel = sessionsOnModel(sessions, family, context.data.session.get(sessionID)?.model)
-
-        usage = {
-          sessionID,
+        const onModel = sessionsOnModel(sessions, family, modelOf(sessionID))
+        const usage: Usage = {
           at: Date.now(),
           otherSessionRunning: isOtherSessionRunning(onModel, family),
           lastToUseModel: isLastToUseModel(onModel, family),
         }
+
+        usages.set(sessionID, usage)
 
         if (!usage.lastToUseModel && key !== undefined) cold.set(sessionID, key)
       } finally {
@@ -204,24 +281,6 @@ export default Plugin.define({
       }
 
       if (!stopped) tick()
-    }
-
-    const show = (next: { sessionID: string; text: string; time: string; working: boolean }) => {
-      if (
-        view.sessionID === next.sessionID &&
-        view.text === next.text &&
-        view.time === next.time &&
-        view.working === next.working
-      ) {
-        return
-      }
-
-      setView((draft) => {
-        draft.sessionID = next.sessionID
-        draft.text = next.text
-        draft.time = next.time
-        draft.working = next.working
-      })
     }
 
     /**
@@ -247,26 +306,75 @@ export default Plugin.define({
       return recapTime(service, at, Date.now())
     }
 
-    /** Shows the stored recap only while it still describes the conversation. */
-    const refreshView = (current: Snapshot) => {
-      const sessionID = current.sessionID
+    /** Shows a session's stored recap only while it still describes the conversation. */
+    const refreshView = (state: Snapshot) => {
+      const sessionID = state.sessionID
 
-      if (sessionID === undefined) {
-        show({ sessionID: '', text: '', time: '', working: false })
-
-        return
-      }
+      if (sessionID === undefined) return
 
       const recap = saved.bySession[sessionID]
-      const fresh = recap !== undefined && current.idle && recap.key === current.stateKey
+      const fresh = recap !== undefined && state.idle && recap.key === state.stateKey
       const working = job !== undefined && job.manual && job.sessionID === sessionID
-
-      show({
-        sessionID,
+      const next: View = {
         text: fresh && !working ? recap.text : '',
         time: fresh && !working ? timeOf(recap.at) : '',
         working,
+      }
+      const shown = views.bySession[sessionID]
+
+      if (shown !== undefined && shown.text === next.text && shown.time === next.time && shown.working === next.working) {
+        return
+      }
+
+      setViews((draft) => {
+        draft.bySession[sessionID] = next
       })
+    }
+
+    /** Forgets the views of sessions that are no longer considered. */
+    const dropViews = (keep: ReadonlySet<string>) => {
+      const gone = Object.keys(views.bySession).filter((id) => !keep.has(id))
+
+      if (gone.length === 0) return
+
+      setViews((draft) => {
+        for (const id of gone) delete draft.bySession[id]
+      })
+    }
+
+    /**
+     * Takes the recap for one state of a session, so that the other windows leave
+     * it alone. Returns false when another window got there first.
+     */
+    const claim = async (sessionID: string, key: string): Promise<boolean> => {
+      if (isClaimedElsewhere(claims.bySession[sessionID], key, me, Date.now(), CLAIM_TTL_MS)) return false
+
+      await written(
+        updateClaims((draft) => {
+          const now = Date.now()
+
+          // Claims left behind by a window that crashed go out with the next one.
+          for (const [id, other] of Object.entries(draft.bySession)) {
+            if (now - other.at >= CLAIM_TTL_MS) delete draft.bySession[id]
+          }
+
+          draft.bySession[sessionID] = { key, by: me, at: now }
+        }),
+      )
+      // Two windows can claim in the same moment. The storage keeps one of the
+      // two; after it has settled, both read the same winner.
+      await sleep(CLAIM_SETTLE_MS)
+
+      return claims.bySession[sessionID]?.by === me
+    }
+
+    /** Gives the claim back. Not waited for: if it fails, the claim expires by itself. */
+    const release = (sessionID: string) => {
+      if (claims.bySession[sessionID]?.by !== me) return
+
+      void updateClaims((draft) => {
+        if (draft.bySession[sessionID]?.by === me) delete draft.bySession[sessionID]
+      }).catch(() => {})
     }
 
     const generate = async (sessionID: string, key: string, manual: boolean) => {
@@ -274,17 +382,41 @@ export default Plugin.define({
 
       const controller = new AbortController()
       let timedOut = false
+      let claimed = false
       const timeout = setTimeout(() => {
         timedOut = true
         controller.abort()
       }, REQUEST_TIMEOUT_MS)
 
       job = { sessionID, key, manual, controller }
+      // Noted before anything can fail, so that a failure is not tried again on
+      // every check.
       attempted.set(sessionID, key)
       debug(`generate session=${sessionID} key=${key} manual=${manual}`)
-      refreshView(snapshot(currentSessionID()))
+      refreshView(snapshot(sessionID, currentSessionID()))
 
       try {
+        claimed = await claim(sessionID, key)
+
+        if (!claimed) {
+          // Not a failure: the other window is doing it. Should that come to
+          // nothing, this window may try once its claim is gone.
+          attempted.delete(sessionID)
+          debug(`yield session=${sessionID} key=${key} to another window`)
+
+          if (manual && !stopped) {
+            context.ui.toast.show({
+              title: TITLE,
+              message: 'Another window is already writing this recap.',
+              variant: 'info',
+            })
+          }
+
+          return
+        }
+
+        if (controller.signal.aborted) throw new Error('Cancelled before the request.')
+
         const result = (await context.client.session.generate(
           { sessionID, prompt: buildPrompt(settings) },
           { signal: controller.signal },
@@ -300,10 +432,12 @@ export default Plugin.define({
           return
         }
 
-        await updateSaved((draft) => {
-          draft.bySession[sessionID] = { key, text, at: Date.now() }
-          prune(draft.bySession, MAX_SAVED)
-        })
+        await written(
+          updateSaved((draft) => {
+            draft.bySession[sessionID] = { key, text, at: Date.now() }
+            prune(draft.bySession, MAX_SAVED)
+          }),
+        )
         debug(`saved session=${sessionID} key=${key} chars=${text.length}`)
       } catch (error) {
         debug(
@@ -323,6 +457,9 @@ export default Plugin.define({
         }
       } finally {
         clearTimeout(timeout)
+
+        if (claimed) release(sessionID)
+
         job = undefined
 
         if (!stopped) tick()
@@ -361,45 +498,73 @@ export default Plugin.define({
       }
     }
 
-    function check() {
-      const sessionID = currentSessionID()
-
-      // Opening a session counts as activity: the waiting time starts over.
-      if (sessionID !== shownSession) {
-        shownSession = sessionID
-        lastInput = Date.now()
-      }
-
-      // A new turn needs the model. Give it up at once.
-      if (job !== undefined && !isIdle(job.sessionID)) job.controller.abort()
-
-      const current = snapshot(sessionID)
-      let decision = decide(current, settings)
+    /**
+     * Decides for one session, including the question to the server about the
+     * other sessions. Returns the state the decision was made for.
+     */
+    const consider = (sessionID: string, current: string | undefined): { state: Snapshot; decision: Decision } => {
+      const state = snapshot(sessionID, current)
+      let decision = decide(state, settings)
 
       // Everything on this side says "recap now". Check the other sessions
       // first, with an answer that is at most a few seconds old.
-      if (decision.type === 'generate' && sessionID !== undefined) {
-        if (!settings.recapColdSessions && cold.get(sessionID) === current.stateKey) {
+      if (decision.type === 'generate') {
+        const usage = usages.get(sessionID)
+
+        if (!settings.recapColdSessions && cold.get(sessionID) === state.stateKey) {
           decision = { type: 'wait', reason: 'another session used the model last' }
-        } else if (
-          usage === undefined ||
-          usage.sessionID !== sessionID ||
-          Date.now() - usage.at > USAGE_TTL_MS
-        ) {
+        } else if (usage === undefined || Date.now() - usage.at > USAGE_TTL_MS) {
           decision = { type: 'wait', reason: 'checking other sessions' }
-          void loadUsage(sessionID, current.stateKey)
+          void loadUsage(sessionID, state.stateKey)
         }
       }
 
       debug(
-        `session=${sessionID ?? '-'} key=${current.stateKey ?? '-'} users=${current.userMessages} ` +
-          `idle=${current.idle} focus=${focus} ` +
-          `auto=${current.auto} decision=${decision.type === 'wait' ? decision.reason.replace(/\d+s ago$/, 'Ns ago') : 'generate'}`,
+        `session=${sessionID} key=${state.stateKey ?? '-'} users=${state.userMessages} ` +
+          `idle=${state.idle} focus=${focus} onScreen=${state.onScreen} ` +
+          `auto=${state.auto} decision=${decision.type === 'wait' ? decision.reason.replace(/\d+s ago$/, 'Ns ago') : 'generate'}`,
+        sessionID,
       )
-      refreshView(current)
 
-      if (decision.type === 'generate' && sessionID !== undefined && current.stateKey !== undefined) {
-        void generate(sessionID, current.stateKey, false)
+      return { state, decision }
+    }
+
+    function check() {
+      const current = currentSessionID()
+      const now = Date.now()
+
+      // Opening a session counts as activity: the waiting time starts over.
+      if (current !== shownSession) {
+        shownSession = current
+        lastInput = now
+      }
+
+      if (current !== undefined) lastOnScreen.set(current, now)
+
+      // A new turn in the session being recapped needs the model. Give it up at once.
+      if (job !== undefined && !isIdle(job.sessionID)) job.controller.abort()
+
+      const candidates = orderCandidates(
+        current,
+        backgroundTabs(current).map((id) => ({ id, turnEndedAt: turnEndedAt(id) })),
+      )
+
+      if (current === undefined) debug('no session on screen')
+
+      dropViews(new Set(candidates))
+
+      let started = false
+
+      for (const sessionID of candidates) {
+        const { state, decision } = consider(sessionID, current)
+
+        refreshView(state)
+
+        // One recap at a time: the first session that is due gets it.
+        if (!started && decision.type === 'generate' && state.stateKey !== undefined) {
+          started = true
+          void generate(sessionID, state.stateKey, false)
+        }
       }
     }
 
@@ -461,13 +626,39 @@ export default Plugin.define({
       turnEnds.set(event.data.sessionID, Date.now())
       tick()
     }
-    // A turn that starts in the session being recapped needs the model: give it
-    // up at once, without waiting for the session's status to catch up.
+    /**
+     * A turn has started somewhere. If it is in the session being recapped, the
+     * recap is outdated and in the way: give it up at once, without waiting for
+     * the session's status to catch up. If it is in another session on the same
+     * model, and the model is treated as one that serves a single conversation
+     * at a time, an automatic recap would hold that turn up: give it up as well,
+     * and let it be tried again later.
+     */
     const onTurnStart = (event: { readonly data: { readonly sessionID: string } }) => {
+      // What was known about the other sessions is out of date now: the next
+      // recap asks the server again before it starts.
+      usages.clear()
+
       try {
-        if (job !== undefined && familyOf(job.sessionID).includes(event.data.sessionID)) job.controller.abort()
+        if (job !== undefined) {
+          const started = event.data.sessionID
+
+          if (familyOf(job.sessionID).includes(started)) {
+            job.controller.abort()
+          } else if (!job.manual && !settings.recapColdSessions) {
+            const mine = modelOf(job.sessionID)
+            const theirs = modelOf(started)
+            const sameModel =
+              mine == null || theirs == null || (mine.id === theirs.id && mine.providerID === theirs.providerID)
+
+            if (sameModel) {
+              attempted.delete(job.sessionID)
+              job.controller.abort()
+            }
+          }
+        }
       } catch {
-        // `tick` aborts as well, from the session's status
+        // `check` aborts as well, from the session's status
       }
 
       tick()
@@ -483,31 +674,35 @@ export default Plugin.define({
 
     const stopSlot = context.ui.slot({
       append: 'session.composer.top',
-      render: (input) => (
-        <Show when={view.sessionID === input.sessionID && (view.working || view.text !== '')}>
-          {/*
-            One text per word in a wrapping row. A single wrapped text would let
-            the terminal break the time after a colon when it lands on the edge.
-          */}
-          <box
-            paddingLeft={3}
-            paddingRight={2}
-            paddingBottom={1}
-            width="100%"
-            flexDirection="row"
-            flexWrap="wrap"
-            columnGap={1}
-          >
-            <For each={recapWords(view.working, view.text, view.time)}>
-              {(word) => (
-                <text fg={context.theme.text.muted} wrapMode="none" flexShrink={0}>
-                  {word}
-                </text>
-              )}
-            </For>
-          </box>
-        </Show>
-      ),
+      render: (input) => {
+        const view = () => views.bySession[input.sessionID]
+
+        return (
+          <Show when={view() !== undefined && (view()!.working || view()!.text !== '')}>
+            {/*
+              One text per word in a wrapping row. A single wrapped text would let
+              the terminal break the time after a colon when it lands on the edge.
+            */}
+            <box
+              paddingLeft={3}
+              paddingRight={2}
+              paddingBottom={1}
+              width="100%"
+              flexDirection="row"
+              flexWrap="wrap"
+              columnGap={1}
+            >
+              <For each={recapWords(view())}>
+                {(word) => (
+                  <text fg={context.theme.text.muted} wrapMode="none" flexShrink={0}>
+                    {word}
+                  </text>
+                )}
+              </For>
+            </box>
+          </Show>
+        )
+      },
     })
 
     context.keymap.layer(() => ({
@@ -533,9 +728,9 @@ export default Plugin.define({
     }))
 
     debug(
-      `loaded trigger=${settings.trigger} idleMs=${settings.idleMs} minUserMessages=${settings.minUserMessages} ` +
-        `auto=${settings.auto} providers=${settings.providers.join(',') || 'all'} ` +
-        `recapColdSessions=${settings.recapColdSessions}`,
+      `loaded window=${me} trigger=${settings.trigger} tabs=${settings.tabs} idleMs=${settings.idleMs} ` +
+        `minUserMessages=${settings.minUserMessages} auto=${settings.auto} ` +
+        `providers=${settings.providers.join(',') || 'all'} recapColdSessions=${settings.recapColdSessions}`,
     )
     tick()
 

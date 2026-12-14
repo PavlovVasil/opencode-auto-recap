@@ -33,6 +33,8 @@ plugin stops matching, it switches itself off and says so.
   the model again. The last 40 sessions are kept.
 - If you send a prompt while a recap is being written, the recap request is
   cancelled so that it does not hold up your turn.
+- Session tabs that are open in the background get their recaps too. See
+  [Session tabs](#session-tabs).
 
 ### When you count as away
 
@@ -58,6 +60,27 @@ typing for `idleMinutes` also produces a recap.
 | Apple Terminal | Unclear; reports conflict. |
 | tmux | Needs `set -g focus-events on` in `~/.tmux.conf`. |
 
+### Session tabs
+
+With several session tabs open, each tab behaves like a terminal of its own. A tab
+counts as left once you have been on another tab for `idleMinutes`; its recap is then
+written in the background and is there when you switch back. The focus of the terminal
+and your key presses belong to the tab on screen and play no part for the others.
+
+- Only one recap is written at a time. The tab on screen comes first, then the
+  background tabs, the most recently finished first.
+- A window writes background recaps only for tabs that were on its screen since it
+  started. Tabs that OpenCode restored at startup and that you have not opened yet
+  are left alone until you open them.
+- The same tabs appear in every OpenCode window. The windows agree among themselves,
+  so a recap is written once, whichever window gets to it first.
+- With a local model that serves one conversation at a time, the guard below applies
+  to tabs as well: a background tab gets its recap only if no other session has used
+  the model since. In practice that means few background recaps on such a setup, on
+  purpose.
+
+Set `tabs` to `false` to recap only the session on screen.
+
 ### The single-slot guard
 
 A local model server with one slot keeps one conversation cached. A background
@@ -68,8 +91,10 @@ automatic recap is only requested when:
 - this session was the last one on that model to run a turn.
 
 Sessions on a different model are ignored: they do not touch this model's cache.
-`/recap` skips both checks. Set `recapColdSessions` to `true` to drop the second
-one, for example with a cloud model.
+While the guard is on, an automatic recap is also given up the moment any session on
+the same model starts a turn, so that it never holds that turn up.
+`/recap` skips these checks. Set `recapColdSessions` to `true` to drop the second
+condition and the giving up, for example with a cloud model.
 
 ## Commands
 
@@ -162,7 +187,8 @@ Set `showTime` to `false` to never show a time.
 | --- | --- | --- |
 | `auto` | `true` | Write recaps automatically. `/recap-auto` overrides it and is remembered. |
 | `trigger` | `"auto"` | What counts as being away: `"focus"`, `"idle"` or `"auto"`. See above. |
-| `idleMinutes` | `3` | Time since the last finished turn before a recap is written. With `idle`, also the time without a key press. |
+| `idleMinutes` | `3` | Time since the last finished turn before a recap is written. With `idle`, also the time without a key press; for a background tab, also the time since you left it. |
+| `tabs` | `true` | Also write recaps for session tabs in the background. See [Session tabs](#session-tabs). |
 | `minUserMessages` | `3` | Sessions with fewer turns get no automatic recap. |
 | `maxChars` | `400` | Longest recap shown. |
 | `providers` | all | List of provider IDs. Only sessions on these providers get automatic recaps, for example `["ollama"]` to keep them to a local model. `/recap` works everywhere. |
@@ -178,8 +204,9 @@ A wrong value keeps the default.
 
 Each recap is one model request that reads the whole session context. Right after a
 turn that context is cached, so the request is short. With a paid provider it is
-still billed, once per finished turn that is followed by time away. The `providers`
-option limits automatic recaps to the providers you list.
+still billed, once per finished turn that is followed by time away, in every tab you
+have used. The `providers` option limits automatic recaps to the providers you list,
+and `tabs` limits them to the session on screen.
 
 ## Privacy
 
@@ -196,7 +223,9 @@ option limits automatic recaps to the providers you list.
 
 ## Known limitations
 
-- Two terminals open on the same session can each request a recap.
+- A session that is on screen in one window and was left in the background in
+  another gets its recap from the second window after `idleMinutes`, even while you
+  are looking at it in the first.
 - An automatic recap that fails is not tried again until the next turn.
 - A single word wider than the terminal overflows the recap line.
 
