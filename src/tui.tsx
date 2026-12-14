@@ -33,6 +33,7 @@ import {
   sessionsOnModel,
   stateKey,
   wasAwayLongEnough,
+  workTime,
   type Claim,
   type Decision,
   type Focus,
@@ -284,6 +285,7 @@ export default Plugin.define({
         idle: sessionID !== undefined && isIdle(sessionID),
         stateKey: key,
         userMessages: countUserMessages(messages),
+        workMs: workTime(messages),
         turnEndedAt: sessionID ? turnEndedAt(sessionID) : 0,
         focus,
         lastInputAt: lastInput,
@@ -635,6 +637,7 @@ export default Plugin.define({
 
       debug(
         `session=${sessionID} key=${state.stateKey ?? '-'} users=${state.userMessages} ` +
+          `work=${Math.floor(state.workMs / 60_000)}min ` +
           `idle=${state.idle} focus=${focus} onScreen=${state.onScreen} ` +
           `auto=${state.auto} decision=${decision.type === 'wait' ? decision.reason.replace(/\d+s ago$/, 'Ns ago') : 'generate'}`,
         sessionID,

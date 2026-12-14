@@ -29,7 +29,10 @@ export interface Settings {
   readonly tabs: boolean
   /** Time that must pass after the last finished turn before a recap is made. */
   readonly idleMs: number
-  /** Sessions with fewer turns (messages from the user) get no automatic recap. */
+  /**
+   * Sessions with fewer messages from the user get no automatic recap, unless
+   * the model has worked in them for `MIN_WORK_MS`.
+   */
   readonly minUserMessages: number
   /** Longest recap shown; longer answers are cut at a word boundary. */
   readonly maxChars: number
@@ -116,7 +119,33 @@ export function readSettings(options: Readonly<Record<string, unknown>> | undefi
 export interface MessageLike {
   readonly id: string
   readonly type: string
-  readonly time: { readonly created: number }
+  readonly time: { readonly created: number; readonly completed?: number }
+}
+
+/**
+ * A session in which the model has worked this long gets a recap however few
+ * messages the user sent. One prompt can start many minutes of work, and that
+ * is when you look away and a recap helps most. In a sample of real sessions,
+ * the first or second turn ran three minutes or longer in 20 of 28.
+ */
+export const MIN_WORK_MS = 180_000
+
+/**
+ * How long the model has worked in a session: the time from start to completion
+ * of each of its steps, added up. Steps still under way do not count.
+ */
+export function workTime(messages: readonly MessageLike[]): number {
+  let total = 0
+
+  for (const message of messages) {
+    const completed = message.time.completed
+
+    if (message.type === 'assistant' && completed !== undefined && completed > message.time.created) {
+      total += completed - message.time.created
+    }
+  }
+
+  return total
 }
 
 // Entries the transcript gets when a setting is switched. They add nothing to
@@ -166,6 +195,8 @@ export interface Snapshot {
   readonly idle: boolean
   readonly stateKey: string | undefined
   readonly userMessages: number
+  /** How long the model has worked in the session so far. */
+  readonly workMs: number
   /** When the last turn finished. 0 when unknown, which counts as long ago. */
   readonly turnEndedAt: number
   /** What the terminal has reported about its focus. */
@@ -199,7 +230,9 @@ export function decide(snapshot: Snapshot, settings: Settings): Decision {
   if (snapshot.generating) return wait('recap in progress')
   if (!snapshot.idle) return wait('session busy')
   if (snapshot.stateKey === undefined) return wait('no messages loaded')
-  if (snapshot.userMessages < settings.minUserMessages) return wait('session too short')
+  if (snapshot.userMessages < settings.minUserMessages && snapshot.workMs < MIN_WORK_MS) {
+    return wait('session too short')
+  }
   if (!snapshot.providerAllowed) return wait('provider not listed')
   if (snapshot.recapKey === snapshot.stateKey) return wait('recap is current')
   if (snapshot.attemptedKey === snapshot.stateKey) return wait('already tried for this state')

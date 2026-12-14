@@ -25,8 +25,9 @@ plugin stops matching, it switches itself off and says so.
   not report their focus.
 - For a session tab in the background, "away" means you switched to another tab. See
   [Session tabs](#session-tabs).
-- The session needs at least `minUserMessages` turns (3 by default). A turn is one
-  message of yours and the answer to it.
+- The session must be worth recapping: at least `minUserMessages` messages of yours
+  (3 by default), or at least three minutes of work by the model. See
+  [`minUserMessages`](#minusermessages).
 - The question goes through the server's `session.generate` call. It is answered by
   the session's own model with the session's context, and nothing is added to the
   transcript.
@@ -209,7 +210,7 @@ allowed range, is ignored and the default is used; the plugin does not report it
 | [`auto`](#auto) | `true` | Write recaps automatically. |
 | [`trigger`](#trigger) | `"auto"` | What counts as being away from the session on screen. |
 | [`idleMinutes`](#idleminutes) | `3` | How long you must be away. |
-| [`minUserMessages`](#minusermessages) | `3` | How long a session must be before it gets a recap. |
+| [`minUserMessages`](#minusermessages) | `3` | How many messages of yours a session needs before it gets a recap. |
 | [`tabs`](#tabs) | `true` | Also recap session tabs in the background. |
 | [`providers`](#providers) | all | Limit automatic recaps to some providers. |
 | [`recapColdSessions`](#recapcoldsessions) | `false` | Recap sessions the model no longer has cached. |
@@ -272,11 +273,22 @@ switch between tasks quickly.
 
 A whole number from `1` to `1000`. Default `3`.
 
-Sessions with fewer messages of yours get no automatic recap: a short session is
+Sessions with fewer messages of yours get no automatic recap: a short exchange is
 quicker to reread than to summarize. Slash commands and switching agent or model do
 not count as messages.
 
-Set it to `1` to recap every session. `/recap` ignores this option.
+There is one exception, which this option does not control. A session in which the
+model has worked for three minutes or more gets a recap however few messages you
+sent. One prompt can start a long job, and that is when you look away and a recap
+helps most. The time counted is how long the model was busy, with all its steps and
+tool calls added up, not the time since you started the session. Three minutes is a
+fixed value; it is not `idleMinutes`, and changing `idleMinutes` does not change it.
+
+So with the default, a session gets automatic recaps once you have sent three
+messages, or once the model has put in three minutes of work, whichever comes first.
+
+Set it to `1` to recap every session. Raise it if you find recaps on short exchanges
+pointless; long jobs are still recapped. `/recap` ignores this option.
 
 ### `tabs`
 
