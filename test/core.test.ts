@@ -20,7 +20,6 @@ import {
   type Recap,
   TIMESTAMP_SERVICE_KEY,
   usesFocus,
-  MIN_WORK_MS,
   workTime,
   wasAwayLongEnough,
   type Snapshot,
@@ -57,6 +56,7 @@ test('settings: defaults', () => {
     tabs: true,
     idleMs: 180_000,
     minUserMessages: 3,
+    minWorkMs: 180_000,
     maxChars: 400,
     recapColdSessions: false,
     graceMs: 0,
@@ -205,11 +205,24 @@ test('decide: few messages are enough when the model has worked long', () => {
   }
 
   assert.equal(reason({ userMessages: 1, workMs: 0 }), 'session too short')
-  assert.equal(reason({ userMessages: 2, workMs: MIN_WORK_MS - 1 }), 'session too short')
-  assert.equal(reason({ userMessages: 1, workMs: MIN_WORK_MS }), 'generate')
+  assert.equal(reason({ userMessages: 2, workMs: settings.minWorkMs - 1 }), 'session too short')
+  assert.equal(reason({ userMessages: 1, workMs: settings.minWorkMs }), 'generate')
   assert.equal(reason({ userMessages: 3, workMs: 0 }), 'generate')
   // The amount of work does not replace the other rules.
-  assert.equal(reason({ userMessages: 1, workMs: MIN_WORK_MS, focus: 'focused' }), 'terminal is focused')
+  assert.equal(reason({ userMessages: 1, workMs: settings.minWorkMs, focus: 'focused' }), 'terminal is focused')
+})
+
+test('decide: either threshold can be moved on its own', () => {
+  const short: Snapshot = { ...ready, userMessages: 2, workMs: 60_000 }
+  const type = (options: Record<string, unknown>) => decide(short, readSettings(options)).type
+
+  assert.equal(type({}), 'wait')
+  assert.equal(type({ minWorkMinutes: 1 }), 'generate')
+  assert.equal(type({ minUserMessages: 2 }), 'generate')
+  assert.equal(type({ minWorkMinutes: 10, minUserMessages: 10 }), 'wait')
+  assert.equal(readSettings({ minWorkMinutes: 0.5 }).minWorkMs, 30_000)
+  assert.equal(readSettings({ minWorkMinutes: 0 }).minWorkMs, 180_000)
+  assert.equal(readSettings({ minWorkMinutes: '5' }).minWorkMs, 180_000)
 })
 
 test('workTime: adds up the finished steps of the model', () => {
@@ -224,7 +237,6 @@ test('workTime: adds up the finished steps of the model', () => {
 
   assert.equal(workTime(messages), 180_000)
   assert.equal(workTime([]), 0)
-  assert.equal(MIN_WORK_MS, 180_000)
 })
 
 test('decide: an outdated recap or attempt does not block a new one', () => {

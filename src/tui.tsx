@@ -867,7 +867,7 @@ export default Plugin.define({
 
     debug(
       `loaded window=${me} trigger=${settings.trigger} tabs=${settings.tabs} idleMs=${settings.idleMs} ` +
-        `minUserMessages=${settings.minUserMessages} auto=${settings.auto} ` +
+        `minUserMessages=${settings.minUserMessages} minWorkMs=${settings.minWorkMs} auto=${settings.auto} ` +
         `providers=${settings.providers.join(',') || 'all'} recapColdSessions=${settings.recapColdSessions} ` +
         `graceMs=${settings.graceMs}`,
     )

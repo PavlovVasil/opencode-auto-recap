@@ -30,10 +30,12 @@ export interface Settings {
   /** Time that must pass after the last finished turn before a recap is made. */
   readonly idleMs: number
   /**
-   * Sessions with fewer messages from the user get no automatic recap, unless
-   * the model has worked in them for `MIN_WORK_MS`.
+   * A session gets automatic recaps once the user has sent this many messages,
+   * or once the model has worked in it for `minWorkMs`, whichever comes first.
    */
   readonly minUserMessages: number
+  /** See `minUserMessages`. */
+  readonly minWorkMs: number
   /** Longest recap shown; longer answers are cut at a word boundary. */
   readonly maxChars: number
   /**
@@ -83,6 +85,7 @@ export const DEFAULTS = {
   trigger: 'auto',
   idleMinutes: 3,
   minUserMessages: 3,
+  minWorkMinutes: 3,
   maxChars: 400,
   graceSeconds: 0,
 } as const
@@ -103,6 +106,7 @@ export function readSettings(options: Readonly<Record<string, unknown>> | undefi
     tabs: raw.tabs !== false,
     idleMs: Math.round(numberIn(raw.idleMinutes, 0.05, 24 * 60, DEFAULTS.idleMinutes) * 60_000),
     minUserMessages: Math.floor(numberIn(raw.minUserMessages, 1, 1000, DEFAULTS.minUserMessages)),
+    minWorkMs: Math.round(numberIn(raw.minWorkMinutes, 0.05, 24 * 60, DEFAULTS.minWorkMinutes) * 60_000),
     maxChars: Math.floor(numberIn(raw.maxChars, 80, 2000, DEFAULTS.maxChars)),
     recapColdSessions: raw.recapColdSessions === true,
     graceMs: Math.round(numberIn(raw.graceSeconds, 0, 120, DEFAULTS.graceSeconds) * 1000),
@@ -123,16 +127,13 @@ export interface MessageLike {
 }
 
 /**
- * A session in which the model has worked this long gets a recap however few
+ * How long the model has worked in a session: the time from start to completion
+ * of each of its steps, added up. Steps still under way do not count.
+ *
+ * A session in which the model has worked long enough gets a recap however few
  * messages the user sent. One prompt can start many minutes of work, and that
  * is when you look away and a recap helps most. In a sample of real sessions,
  * the first or second turn ran three minutes or longer in 20 of 28.
- */
-export const MIN_WORK_MS = 180_000
-
-/**
- * How long the model has worked in a session: the time from start to completion
- * of each of its steps, added up. Steps still under way do not count.
  */
 export function workTime(messages: readonly MessageLike[]): number {
   let total = 0
@@ -230,7 +231,7 @@ export function decide(snapshot: Snapshot, settings: Settings): Decision {
   if (snapshot.generating) return wait('recap in progress')
   if (!snapshot.idle) return wait('session busy')
   if (snapshot.stateKey === undefined) return wait('no messages loaded')
-  if (snapshot.userMessages < settings.minUserMessages && snapshot.workMs < MIN_WORK_MS) {
+  if (snapshot.userMessages < settings.minUserMessages && snapshot.workMs < settings.minWorkMs) {
     return wait('session too short')
   }
   if (!snapshot.providerAllowed) return wait('provider not listed')
