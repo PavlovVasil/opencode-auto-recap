@@ -1,0 +1,400 @@
+// Pure logic of the auto recap plugin: settings, the decision when to recap,
+// the prompt, and cleaning of the model's answer. No OpenCode imports, so this
+// file is covered by plain `node --test`.
+
+/**
+ * What counts as being away:
+ * - `focus`: the terminal window has lost the focus, as in Claude Code.
+ * - `idle`: no key was pressed for the waiting time.
+ * - `auto`: `focus`, once the terminal has reported a focus change at least
+ *   once; `idle` until then. Covers terminals that never report focus.
+ */
+export type Trigger = 'focus' | 'idle' | 'auto'
+
+export const TRIGGERS: readonly Trigger[] = ['focus', 'idle', 'auto']
+
+/** What the terminal has reported about its focus so far. */
+export type Focus = 'unknown' | 'focused' | 'blurred'
+
+export interface Settings {
+  /** Automatic recaps are on unless the user switched them with /recap-auto. */
+  readonly auto: boolean
+  /** What counts as being away. */
+  readonly trigger: Trigger
+  /** Time that must pass after the last finished turn before a recap is made. */
+  readonly idleMs: number
+  /** Sessions with fewer turns (messages from the user) get no automatic recap. */
+  readonly minUserMessages: number
+  /** Longest recap shown; longer answers are cut at a word boundary. */
+  readonly maxChars: number
+  /**
+   * Also recap a session automatically when another session used the model after
+   * it. Off by default: with a local model that keeps one conversation cached,
+   * such a recap is slow and throws away the other session's cache.
+   */
+  readonly recapColdSessions: boolean
+  /**
+   * Providers whose sessions get automatic recaps. Empty means all. Use it to
+   * keep automatic recaps to a local model, so that a paid one is never billed.
+   */
+  readonly providers: readonly string[]
+  /** Language of the recap. Undefined follows the conversation. */
+  readonly language: string | undefined
+  /** Extra instructions added to the recap prompt. */
+  readonly instructions: string | undefined
+  /**
+   * Show the time a recap was written, in the format of the message timestamps
+   * plugin. Needs that plugin; without it no time is shown.
+   */
+  readonly showTime: boolean
+  /** Optional file that receives one line per decision change, for debugging. */
+  readonly debugLog: string | undefined
+}
+
+const MAX_INSTRUCTIONS = 600
+const MAX_LANGUAGE = 60
+
+/** A trimmed, single-line string of at most `max` characters, or undefined. */
+function text(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+
+  const cleaned = value.replace(/\s+/g, ' ').trim().slice(0, max)
+
+  return cleaned === '' ? undefined : cleaned
+}
+
+export const DEFAULTS = {
+  trigger: 'auto',
+  idleMinutes: 3,
+  minUserMessages: 3,
+  maxChars: 400,
+} as const
+
+function numberIn(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max
+    ? value
+    : fallback
+}
+
+/** Reads the plugin options from the config. Wrong or missing values keep the default. */
+export function readSettings(options: Readonly<Record<string, unknown>> | undefined): Settings {
+  const raw = options ?? {}
+
+  return {
+    auto: raw.auto !== false,
+    trigger: TRIGGERS.includes(raw.trigger as Trigger) ? (raw.trigger as Trigger) : DEFAULTS.trigger,
+    idleMs: Math.round(numberIn(raw.idleMinutes, 0.05, 24 * 60, DEFAULTS.idleMinutes) * 60_000),
+    minUserMessages: Math.floor(numberIn(raw.minUserMessages, 1, 1000, DEFAULTS.minUserMessages)),
+    maxChars: Math.floor(numberIn(raw.maxChars, 80, 2000, DEFAULTS.maxChars)),
+    recapColdSessions: raw.recapColdSessions === true,
+    providers: Array.isArray(raw.providers)
+      ? raw.providers.filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '').map((entry) => entry.trim())
+      : [],
+    language: text(raw.language, MAX_LANGUAGE),
+    instructions: text(raw.instructions, MAX_INSTRUCTIONS),
+    showTime: raw.showTime !== false,
+    debugLog: typeof raw.debugLog === 'string' && raw.debugLog.length > 0 ? raw.debugLog : undefined,
+  }
+}
+
+export interface MessageLike {
+  readonly id: string
+  readonly type: string
+  readonly time: { readonly created: number }
+}
+
+// Entries the transcript gets when a setting is switched. They add nothing to
+// the conversation, so they must not make a recap look outdated.
+const SETTING_MESSAGES: ReadonlySet<string> = new Set(['agent-switched', 'model-switched', 'location-switched'])
+
+/**
+ * Identifies the state of a conversation: the ID of its newest message. A recap
+ * belongs to one state and is outdated as soon as the conversation moves on.
+ */
+export function stateKey(messages: readonly MessageLike[]): string | undefined {
+  let newest: MessageLike | undefined
+
+  for (const message of messages) {
+    if (SETTING_MESSAGES.has(message.type)) continue
+
+    if (
+      newest === undefined ||
+      message.time.created > newest.time.created ||
+      (message.time.created === newest.time.created && message.id > newest.id)
+    ) {
+      newest = message
+    }
+  }
+
+  return newest?.id
+}
+
+export function countUserMessages(messages: readonly MessageLike[]): number {
+  return messages.filter((message) => message.type === 'user').length
+}
+
+export interface Snapshot {
+  readonly now: number
+  /** Automatic recaps are switched on. */
+  readonly auto: boolean
+  /** The session on screen, if any. */
+  readonly sessionID: string | undefined
+  /** The session and all its subagents are idle. */
+  readonly idle: boolean
+  readonly stateKey: string | undefined
+  readonly userMessages: number
+  /** When the last turn finished. 0 when unknown, which counts as long ago. */
+  readonly turnEndedAt: number
+  /** What the terminal has reported about its focus. */
+  readonly focus: Focus
+  /** Latest of: last key press, session opened, plugin started. */
+  readonly lastInputAt: number
+  /** The session's provider is one that gets automatic recaps. */
+  readonly providerAllowed: boolean
+  /** State the stored recap of this session belongs to. */
+  readonly recapKey: string | undefined
+  /** State an automatic recap was last tried for, whether it worked or not. */
+  readonly attemptedKey: string | undefined
+  /** A recap request is running. */
+  readonly generating: boolean
+  /** A session outside this one's family is running a turn. */
+  readonly otherSessionRunning: boolean
+  /** No other session ran a turn after this one, so the model still has it cached. */
+  readonly lastToUseModel: boolean
+}
+
+export type Decision =
+  | { readonly type: 'generate' }
+  | { readonly type: 'wait'; readonly reason: string }
+
+const wait = (reason: string): Decision => ({ type: 'wait', reason })
+
+/** Decides whether an automatic recap should be requested now. */
+export function decide(snapshot: Snapshot, settings: Settings): Decision {
+  if (!snapshot.auto) return wait('auto off')
+  if (snapshot.sessionID === undefined) return wait('no session on screen')
+  if (snapshot.generating) return wait('recap in progress')
+  if (!snapshot.idle) return wait('session busy')
+  if (snapshot.stateKey === undefined) return wait('no messages loaded')
+  if (snapshot.userMessages < settings.minUserMessages) return wait('session too short')
+  if (!snapshot.providerAllowed) return wait('provider not listed')
+  if (snapshot.recapKey === snapshot.stateKey) return wait('recap is current')
+  if (snapshot.attemptedKey === snapshot.stateKey) return wait('already tried for this state')
+  if (snapshot.otherSessionRunning) return wait('another session is running')
+  if (!snapshot.lastToUseModel && !settings.recapColdSessions) {
+    return wait('another session used the model last')
+  }
+
+  const sinceTurn = snapshot.now - snapshot.turnEndedAt
+
+  if (sinceTurn < settings.idleMs) return wait(`turn ended ${Math.floor(sinceTurn / 1000)}s ago`)
+
+  if (usesFocus(settings.trigger, snapshot.focus)) {
+    if (snapshot.focus !== 'blurred') return wait('terminal is focused')
+  } else {
+    const sinceInput = snapshot.now - snapshot.lastInputAt
+
+    if (sinceInput < settings.idleMs) return wait(`key pressed ${Math.floor(sinceInput / 1000)}s ago`)
+  }
+
+  return { type: 'generate' }
+}
+
+/**
+ * True when being away is judged by the terminal's focus, false when it is
+ * judged by key presses.
+ */
+export function usesFocus(trigger: Trigger, focus: Focus): boolean {
+  if (trigger === 'focus') return true
+  if (trigger === 'idle') return false
+
+  return focus !== 'unknown'
+}
+
+/** True when sessions of this provider get automatic recaps. */
+export function isProviderAllowed(providers: readonly string[], providerID: string | null | undefined): boolean {
+  if (providers.length === 0) return true
+
+  return typeof providerID === 'string' && providers.includes(providerID)
+}
+
+export interface ModelLike {
+  readonly id: string
+  readonly providerID: string
+}
+
+export interface SessionLike {
+  readonly id: string
+  readonly time: { readonly busy?: number; readonly idle?: number }
+  readonly model?: ModelLike | null
+}
+
+/**
+ * Keeps the sessions that share a model server with `family`: the family itself
+ * and every session on the same model. A session on another model does not
+ * touch this model's cache. Sessions whose model is unknown are kept, to be safe.
+ */
+export function sessionsOnModel(
+  sessions: readonly SessionLike[],
+  family: ReadonlySet<string>,
+  model: ModelLike | null | undefined,
+): SessionLike[] {
+  return sessions.filter(
+    (session) =>
+      family.has(session.id) ||
+      model == null ||
+      session.model == null ||
+      (session.model.id === model.id && session.model.providerID === model.providerID),
+  )
+}
+
+/** When a session last ran a turn: the later of its start and its end. */
+function lastRun(session: SessionLike): number {
+  return Math.max(session.time.busy ?? 0, session.time.idle ?? 0)
+}
+
+/**
+ * True when no session outside `family` ran a turn after the family did. Then
+ * the family's conversation is the one a single-slot model server has cached.
+ */
+export function isLastToUseModel(sessions: readonly SessionLike[], family: ReadonlySet<string>): boolean {
+  let own = 0
+  let others = 0
+
+  for (const session of sessions) {
+    if (family.has(session.id)) own = Math.max(own, lastRun(session))
+    else others = Math.max(others, lastRun(session))
+  }
+
+  return own >= others
+}
+
+/** True when a session outside `family` is in the middle of a turn. */
+export function isOtherSessionRunning(sessions: readonly SessionLike[], family: ReadonlySet<string>): boolean {
+  return sessions.some(
+    (session) => !family.has(session.id) && (session.time.busy ?? 0) > (session.time.idle ?? 0),
+  )
+}
+
+export function buildPrompt(options: Pick<Settings, 'language' | 'instructions'> = { language: undefined, instructions: undefined }): string {
+  const language =
+    options.language === undefined ? 'the language the conversation is held in' : options.language
+
+  return [
+    'The user stepped away from this conversation and is now coming back to it.',
+    `Write a recap for them in ${language}. It must be very short: two sentences at the very most, 40 words at the very most.`,
+    'First say what is being worked on overall. Then give the current state: what was last done or checked, and what is waiting for the user, if anything.',
+    'Answer with the recap only, as plain text: no markdown, no list, no heading, no introduction such as "Recap:".',
+    'Do not call tools, do not continue the work and do not answer earlier questions.',
+    ...(options.instructions === undefined ? [] : [`Also follow these instructions from the user: ${options.instructions}`]),
+  ].join(' ')
+}
+
+/** Turns the model's answer into one clean line, or '' when nothing usable is left. */
+export function cleanRecap(raw: unknown, maxChars: number): string {
+  if (typeof raw !== 'string') return ''
+
+  // Only markdown markup is removed. Characters that are part of the text, as in
+  // snake_case, issue #12 or a > b, stay.
+  let text = raw
+    .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, ' ')
+    .replace(/<think(?:ing)?>[\s\S]*$/i, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^[ \t]*(?:#{1,6}|>|[-*+])[ \t]+/gm, '')
+    .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '$1')
+    .replace(/(?<![\w*])\*(?=\S)(.+?)(?<=\S)\*(?![\w*])/g, '$1')
+    .replace(/`+/g, '')
+    // Control characters, such as terminal escape sequences, have no place in a
+    // line of text on screen.
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  text = text.replace(/^(?:recap|summary)\s*[:\-–—]\s*/i, '').trim()
+
+  if (text.length <= maxChars) return text
+
+  const cut = text.slice(0, maxChars - 1)
+  const space = cut.lastIndexOf(' ')
+
+  return `${(space > maxChars * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,;:.]+$/, '')}…`
+}
+
+export interface Recap {
+  readonly key: string
+  readonly text: string
+  readonly at: number
+}
+
+/** Drops the oldest stored recaps so the store never grows past `keep` sessions. */
+export function prune(bySession: Record<string, Recap>, keep: number): void {
+  const ids = Object.keys(bySession)
+
+  if (ids.length <= keep) return
+
+  ids
+    .sort((a, b) => (bySession[a]?.at ?? 0) - (bySession[b]?.at ?? 0))
+    .slice(0, ids.length - keep)
+    .forEach((id) => {
+      delete bySession[id]
+    })
+}
+
+/**
+ * The service the message timestamps plugin publishes for other plugins: the
+ * time format the user has chosen there. See that plugin's README.
+ */
+export interface TimestampService {
+  readonly version: 1
+  /** False while the user has timestamps switched off. */
+  enabled(): boolean
+  /** Formats a time in milliseconds the way message timestamps are shown. */
+  format(ms: number, now?: number): string
+  /** Calls the listener after the settings change. Returns a function that stops it. */
+  subscribe?(listener: () => void): () => void
+}
+
+/** Where the message timestamps plugin publishes its service on `globalThis`. */
+export const TIMESTAMP_SERVICE_KEY = Symbol.for('message-timestamps.api')
+
+/**
+ * Looks the service up. It is optional: undefined when the message timestamps
+ * plugin is not loaded, or publishes a version this plugin does not know.
+ */
+export function findTimestampService(scope: object = globalThis): TimestampService | undefined {
+  try {
+    const candidate = (scope as Record<symbol, unknown>)[TIMESTAMP_SERVICE_KEY]
+
+    if (
+      typeof candidate === 'object' &&
+      candidate !== null &&
+      (candidate as { version?: unknown }).version === 1 &&
+      typeof (candidate as { enabled?: unknown }).enabled === 'function' &&
+      typeof (candidate as { format?: unknown }).format === 'function'
+    ) {
+      return candidate as TimestampService
+    }
+  } catch {
+    // an unreadable slot means no service
+  }
+
+  return undefined
+}
+
+/**
+ * The time to show behind a recap written at `at`, or '' for none. There is a
+ * time only when the service is there and the user has timestamps switched on.
+ */
+export function recapTime(service: TimestampService | undefined, at: number, now: number): string {
+  if (service === undefined || at <= 0) return ''
+
+  try {
+    if (!service.enabled()) return ''
+
+    const text = service.format(at, now)
+
+    return typeof text === 'string' ? text.trim() : ''
+  } catch {
+    return ''
+  }
+}

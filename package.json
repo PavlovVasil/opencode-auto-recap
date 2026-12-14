@@ -1,0 +1,48 @@
+{
+  "name": "opencode-auto-recap",
+  "version": "0.1.0",
+  "description": "OpenCode TUI plugin that shows a short recap of the session above the prompt when you come back to the terminal.",
+  "type": "module",
+  "license": "MIT",
+  "author": "PavlovVasil",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PavlovVasil/opencode-auto-recap.git"
+  },
+  "homepage": "https://github.com/PavlovVasil/opencode-auto-recap#readme",
+  "bugs": {
+    "url": "https://github.com/PavlovVasil/opencode-auto-recap/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "tui",
+    "recap",
+    "summary"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/core.test.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.0.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "^2.5.1",
+    "@opentui/solid": "^0.9.4",
+    "@types/node": "^24.0.0",
+    "solid-js": "^1.9.12",
+    "typescript": "^5.9.0"
+  }
+}
