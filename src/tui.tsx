@@ -178,8 +178,8 @@ export default Plugin.define({
     // window, and another window may be the one you are reading it in.
     const lastOnScreen = new Map<string, number>()
     // The state of each session for which a recap may be shown. A recap is
-    // written early for a background tab, but shown only once you have really
-    // been away: see `reveal`.
+    // written as soon as you leave a session, but shown only once you have
+    // really been away: see `reveal`.
     const revealed = new Map<string, string>()
     // Sessions you have just returned to after a long absence, until their
     // messages are loaded and the state they are in is known.
@@ -380,6 +380,8 @@ export default Plugin.define({
       if (sessionID === undefined || state.stateKey === undefined || !state.onScreen) return
 
       if (returned.delete(sessionID) || (state.idle && absentLongEnough(state, settings))) {
+        if (revealed.get(sessionID) !== state.stateKey) debug(`reveal session=${sessionID} key=${state.stateKey}`)
+
         revealed.set(sessionID, state.stateKey)
       }
     }
@@ -734,6 +736,19 @@ export default Plugin.define({
     }
 
     const onFocus = () => {
+      // Judge the absence at the moment it ends, before it is forgotten. The
+      // regular check may not have run since the waiting time passed: it runs
+      // every few seconds, and not at all while the computer sleeps.
+      if (focus === 'blurred') {
+        try {
+          const current = currentSessionID()
+
+          if (current !== undefined) reveal(snapshot(current, current))
+        } catch {
+          // the check below reports what is wrong
+        }
+      }
+
       focus = 'focused'
       blurredAt = 0
       tick()

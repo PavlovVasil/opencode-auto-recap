@@ -533,6 +533,14 @@ only `/recap`.
   in between. Placing it under the last message would mean reaching into OpenCode's
   internal screen structure, which can change with any release and would make the
   plugin fragile.
+- **Being away means the terminal is not focused.** Once your terminal has reported
+  its focus, walking away from the computer with the OpenCode window still focused
+  does not count, and no recap is written. Whether locking the screen takes the focus
+  away depends on the desktop. Set `trigger` to `"idle"` if you want silence at the
+  keyboard to count instead.
+- **Coming back restarts the count.** The time away is counted from the moment the
+  terminal last lost the focus. If the terminal gets the focus in between, even for a
+  moment, the absence starts over.
 - A session that is on screen in one window and was left in the background in
   another gets its recap written by the second window. It is only shown in a window
   where you have been away from it long enough.
