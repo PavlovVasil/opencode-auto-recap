@@ -27,7 +27,7 @@ plugin stops matching, it switches itself off and says so.
   [Session tabs](#session-tabs).
 - The session must be worth recapping: at least `minUserMessages` messages of yours
   (3 by default), or at least `minWorkMinutes` of work by the model (3 by default),
-  whichever comes first. See [`minUserMessages`](#minusermessages).
+  whichever comes first. See [Which sessions get a recap](#which-sessions-get-a-recap).
 - The question goes through the server's `session.generate` call. It is answered by
   the session's own model with the session's context, and nothing is added to the
   transcript.
@@ -43,6 +43,44 @@ plugin stops matching, it switches itself off and says so.
   it is given up. See [`graceSeconds`](#graceseconds).
 - Nothing is shown while an automatic recap is being written; the line appears when
   it is ready. Only `/recap` shows "Writing a recap…" in the meantime.
+
+### Which sessions get a recap
+
+A recap of a session you can take in at a glance is noise, so a session has to be
+substantial before it gets automatic recaps. There are two ways to be substantial,
+and a session needs only one of them:
+
+| Threshold | Default | It catches |
+| --- | --- | --- |
+| [`minUserMessages`](#minusermessages) | 3 messages of yours | a conversation: several exchanges, each perhaps short |
+| [`minWorkMinutes`](#minworkminutes) | 3 minutes of work by the model | a job: one prompt, after which the model works for a long time |
+
+Why both, and not one:
+
+- **Messages alone miss long jobs.** You send one prompt, the model works for a
+  quarter of an hour, and by the count of your messages the session is "too short".
+  That is the session where you looked away and a recap helps most. In a sample of
+  real sessions, the first or second turn lasted three minutes or longer in 20 of
+  28.
+- **Work alone misses conversations.** With a fast model, a long back-and-forth of
+  quick answers never adds up to much working time, yet after twenty exchanges you may
+  well have lost the thread.
+- **People work differently.** Some go step by step, some hand over a whole task; a
+  local model takes minutes where a hosted one takes seconds. No single number fits
+  all of that, so each way of working has its own threshold, and you can move either.
+
+Examples with the defaults:
+
+| Session | Your messages | Model's work | Recap? |
+| --- | --- | --- | --- |
+| Two quick questions | 2 | 20 seconds | No |
+| Four quick questions | 4 | 40 seconds | Yes, by messages |
+| One prompt, a long review | 1 | 16 minutes | Yes, by work |
+| Two prompts, each a two-minute job | 2 | 4 minutes | Yes, by work |
+
+The model's work is the time it was busy in the session, with all its steps and tool
+calls added up over all turns. It is unrelated to [`idleMinutes`](#idleminutes), which
+is about how long you are away. `/recap` ignores both thresholds.
 
 ### When you count as away
 
@@ -285,7 +323,8 @@ or model do not count as messages.
 
 Set it to `1` to recap every session. Raise it if you find recaps on short exchanges
 pointless; sessions with long jobs still qualify through `minWorkMinutes`. `/recap`
-ignores both thresholds.
+ignores both thresholds. See
+[Which sessions get a recap](#which-sessions-get-a-recap) for why there are two.
 
 ### `minWorkMinutes`
 
@@ -305,9 +344,8 @@ Lower it if you want recaps after shorter jobs, for example with a fast model. R
 it to leave short jobs alone. To recap by the number of your messages only, set it to
 a value no session reaches, such as `1440`.
 
-Why two thresholds: sessions differ a great deal from person to person, in pace and
-in kind, and neither measure fits everyone. Some work in many short exchanges, others
-send one prompt and let the model run. Either way of working reaches one of the two.
+Why there are two thresholds is explained under
+[Which sessions get a recap](#which-sessions-get-a-recap).
 
 ### `tabs`
 

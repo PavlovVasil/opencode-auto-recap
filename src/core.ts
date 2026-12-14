@@ -32,9 +32,14 @@ export interface Settings {
   /**
    * A session gets automatic recaps once the user has sent this many messages,
    * or once the model has worked in it for `minWorkMs`, whichever comes first.
+   *
+   * Two thresholds, because neither fits every way of working. Counting
+   * messages misses the long job: one prompt, a quarter of an hour of work,
+   * "too short". Measuring work misses the long conversation: twenty quick
+   * answers from a fast model add up to very little. See `isSubstantial`.
    */
   readonly minUserMessages: number
-  /** See `minUserMessages`. */
+  /** The other threshold: how long the model must have worked. See `minUserMessages`. */
   readonly minWorkMs: number
   /** Longest recap shown; longer answers are cut at a word boundary. */
   readonly maxChars: number
@@ -130,10 +135,8 @@ export interface MessageLike {
  * How long the model has worked in a session: the time from start to completion
  * of each of its steps, added up. Steps still under way do not count.
  *
- * A session in which the model has worked long enough gets a recap however few
- * messages the user sent. One prompt can start many minutes of work, and that
- * is when you look away and a recap helps most. In a sample of real sessions,
- * the first or second turn ran three minutes or longer in 20 of 28.
+ * It is one of the two measures of whether a session is worth a recap: see
+ * `isSubstantial`.
  */
 export function workTime(messages: readonly MessageLike[]): number {
   let total = 0
@@ -231,9 +234,7 @@ export function decide(snapshot: Snapshot, settings: Settings): Decision {
   if (snapshot.generating) return wait('recap in progress')
   if (!snapshot.idle) return wait('session busy')
   if (snapshot.stateKey === undefined) return wait('no messages loaded')
-  if (snapshot.userMessages < settings.minUserMessages && snapshot.workMs < settings.minWorkMs) {
-    return wait('session too short')
-  }
+  if (!isSubstantial(snapshot, settings)) return wait('session too short')
   if (!snapshot.providerAllowed) return wait('provider not listed')
   if (snapshot.recapKey === snapshot.stateKey) return wait('recap is current')
   if (snapshot.attemptedKey === snapshot.stateKey) return wait('already tried for this state')
@@ -246,6 +247,28 @@ export function decide(snapshot: Snapshot, settings: Settings): Decision {
   const notYet = notAwayYet(snapshot, settings)
 
   return notYet === undefined ? { type: 'generate' } : wait(notYet)
+}
+
+/**
+ * True when the session is worth a recap: a session you can take in at a glance
+ * is quicker to reread than to summarize.
+ *
+ * Either of two things makes a session substantial, and one is enough:
+ *
+ * - The user has sent `minUserMessages` messages. This catches a conversation,
+ *   several exchanges, however short each one is.
+ * - The model has worked in it for `minWorkMs`. This catches a job: one prompt
+ *   that starts minutes of work, which is when the user looks away and a recap
+ *   helps most. In a sample of real sessions, the first or second turn lasted
+ *   three minutes or longer in 20 of 28.
+ *
+ * Both are kept because people work differently, step by step or by handing
+ * over whole tasks, and models differ in speed by an order of magnitude. Each
+ * way of working reaches one of the two thresholds, and each can be moved
+ * without touching the other.
+ */
+export function isSubstantial(snapshot: Snapshot, settings: Settings): boolean {
+  return snapshot.userMessages >= settings.minUserMessages || snapshot.workMs >= settings.minWorkMs
 }
 
 /**

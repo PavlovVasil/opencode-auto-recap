@@ -9,6 +9,7 @@ import {
   isClaimedElsewhere,
   isLastToUseModel,
   isProviderAllowed,
+  isSubstantial,
   isOtherSessionRunning,
   notAwayYet,
   orderCandidates,
@@ -210,6 +211,16 @@ test('decide: few messages are enough when the model has worked long', () => {
   assert.equal(reason({ userMessages: 3, workMs: 0 }), 'generate')
   // The amount of work does not replace the other rules.
   assert.equal(reason({ userMessages: 1, workMs: settings.minWorkMs, focus: 'focused' }), 'terminal is focused')
+})
+
+test('isSubstantial: a conversation or a job, one is enough', () => {
+  const session = (userMessages: number, workMs: number): Snapshot => ({ ...ready, userMessages, workMs })
+
+  assert.equal(isSubstantial(session(2, 20_000), settings), false, 'two quick questions')
+  assert.equal(isSubstantial(session(4, 40_000), settings), true, 'four quick questions')
+  assert.equal(isSubstantial(session(1, 16 * 60_000), settings), true, 'one prompt, a long review')
+  assert.equal(isSubstantial(session(2, 4 * 60_000), settings), true, 'two prompts, two-minute jobs')
+  assert.equal(isSubstantial(session(0, 0), settings), false)
 })
 
 test('decide: either threshold can be moved on its own', () => {
